@@ -23,12 +23,16 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [最新 DMG · GitHub 公共下载（无需登录）](https://raw.githubusercontent.com/ylgit1/CodexHarbor/release-assets/latest/Codex-Harbor-arm64.dmg)
+- [稳定版 DMG · GitHub 公共下载（无需登录）](https://raw.githubusercontent.com/ylgit1/CodexHarbor/release-assets/latest/Codex-Harbor-arm64.dmg)
 - [Gitee 发行版安装包（按版本选择附件）](https://gitee.com/yangxiaoyong01/CodexHarbor/releases)
 - [v0.1.38 固定版本 · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/Codex-Harbor-v0.1.38-arm64.dmg)
 - Gitee 发布附件独立于 GitHub，需要单独上传和核验；以发行版页面显示的实际附件为准，未同步完成时请先从 GitHub 下载。
 
 可用 SHA-256 校验清单核验 v0.1.38 DMG 的完整性。[下载校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/SHA256SUMS)
+
+**v0.1.40 预览版**
+
+代理切换使用常驻 Mihomo。VPN Gate 重新筛选只更新志愿节点和家宽候选名单，点击测速才测试整个订阅，并按实际延迟排序。预览安装包适用于 Apple 芯片 Mac，要求 macOS 14 或更新版本，使用本机签名且未经 Apple 公证。[GitHub 预览版](https://github.com/ylgit1/CodexHarbor/releases/tag/v0.1.40-preview) · [Gitee 预览版](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.40-preview)
 
 **v0.1.39 源码更新**
 
@@ -191,8 +195,7 @@ WireGuard Endpoint 优选接受最多 5 个手动候选，依次隔离验证 Clo
 可在独立端口上运行应用的 VPN Gate 测速和切换检查。加 `--download` 测试同路径的实际下载。
 
 **安装资源**：离线内置 Mihomo 及地理规则数据；仅从经过校验的安装资源修复。
-内置核心分发及源码对应关系仍待最终发布审核，参见
-[第三方内核发布审计](Resources/Mihomo/README.md)。当前分支不得视为正式发布版本。
+安装包包含内核与地理规则数据的来源和许可证。[Mihomo 来源与构建资料](Resources/Mihomo/README.md) · [地理规则数据](Resources/GeoData/README.md)
 
 换一台 **macOS 14+ Apple Silicon Mac** 安装 Codex Harbor 后，可以重新添加这些公开
 来源，并在当地网络重新测速、核对出口；不依赖原电脑或原家宽。自定义订阅、收藏和测速

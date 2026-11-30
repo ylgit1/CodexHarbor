@@ -49,6 +49,8 @@ agent_plist="$mounted_app/Contents/Library/LaunchAgents/com.codexharbor.proxy-ag
 [[ -f "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/geosite.dat" ]]
 [[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoData-README.md" ]]
 [[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoData-SHA256SUMS" ]]
+[[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoIP-LICENSE" ]]
+[[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoSite-LICENSE" ]]
 (cd "$mounted_app/Contents/Resources/Mihomo/$(uname -m)" && /usr/bin/shasum -a 256 -c GeoData-SHA256SUMS)
 [[ -s "$mounted_app/Contents/Resources/Mihomo/LICENSE" ]]
 [[ -s "$mounted_app/Contents/Resources/Mihomo/README.md" ]]

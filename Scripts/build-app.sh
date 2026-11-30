@@ -254,6 +254,7 @@ cp "$mihomo_source/mihomo" "$geo_source/geoip.dat" "$geo_source/geosite.dat" "$m
 chmod 644 "$mihomo_destination/geoip.dat" "$mihomo_destination/geosite.dat"
 cp "$project_root/Resources/GeoData/README.md" "$mihomo_destination/GeoData-README.md"
 cp "$geo_manifest" "$mihomo_destination/GeoData-SHA256SUMS"
+cp "$project_root/Resources/GeoData/GeoIP-LICENSE" "$project_root/Resources/GeoData/GeoSite-LICENSE" "$mihomo_destination/"
 cp "$project_root/Resources/Mihomo/LICENSE" "$project_root/Resources/Mihomo/README.md" "$staging_app_path/Contents/Resources/Mihomo/"
 mkdir -p "$staging_app_path/Contents/Resources/Yams"
 cp "$project_root/Resources/Yams/LICENSE" "$project_root/Resources/Yams/LICENSE-libyaml" "$staging_app_path/Contents/Resources/Yams/"

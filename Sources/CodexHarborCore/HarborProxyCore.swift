@@ -147,6 +147,32 @@ public enum HarborProxyNodeDeduplication {
         public let replacementIDs: [String: String]
     }
 
+    package struct ServerAddress: Hashable, Sendable {
+        let host: String
+        let port: Int
+
+        package init(_ node: HarborProxyNode) {
+            host = HarborIPAddress.normalizedLiteral(node.host) ?? node.host.lowercased()
+            port = node.port
+        }
+    }
+
+    /// Keep one visible node per address from an already ranked list.
+    /// A pending or active selection may take priority at the same address.
+    package static func onePerAddress(
+        _ rankedNodes: [HarborProxyNode], prioritizing preferredIDs: [String] = []
+    ) -> [HarborProxyNode] {
+        let preferred = preferredIDs.compactMap { id in rankedNodes.first { $0.id == id } }
+        let preferredByAddress = Dictionary(preferred.map { (ServerAddress($0), $0.id) },
+                                            uniquingKeysWith: { first, _ in first })
+        var seen = Set<ServerAddress>()
+        return rankedNodes.filter { node in
+            let address = ServerAddress(node)
+            if let preferredID = preferredByAddress[address], node.id != preferredID { return false }
+            return seen.insert(address).inserted
+        }
+    }
+
     static func endpoint(_ node: HarborProxyNode, withinSubscriptions: Bool = false) -> HarborProxyNode {
         var key = node
         key.id = ""
@@ -155,7 +181,7 @@ public enum HarborProxyNodeDeduplication {
         key.automaticName = nil
         key.vpnGateMetrics = nil
         if !withinSubscriptions { key.subscriptionID = "" }
-        key.host = HarborIPAddress.normalizedLiteral(node.host) ?? node.host.lowercased()
+        key.host = ServerAddress(node).host
         return key
     }
 

@@ -865,6 +865,31 @@ struct HarborNetworkProxyTests {
             [duplicate, port, port], excluding: [original]).map(\.id) == ["port"])
     }
 
+    @Test("Node lists show one ranked profile per address and favor the current selection")
+    func visibleAddressDeduplication() {
+        let fast = HarborProxyNode(id: "fast", name: "Fast", protocolName: "vless",
+            host: "Relay.Example.test", port: 443, credential: "fixture")
+        var selected = fast
+        selected.id = "selected"
+        selected.host = "relay.example.test"
+        selected.protocolName = "trojan"
+        var otherPort = fast
+        otherPort.id = "other-port"
+        otherPort.port = 8443
+        let ipv6 = HarborProxyNode(id: "ipv6", name: "IPv6", protocolName: "vless",
+            host: "2001:db8::1", port: 443, credential: "fixture")
+        var ipv6Variant = ipv6
+        ipv6Variant.id = "ipv6-variant"
+        ipv6Variant.host = "[2001:0db8:0:0:0:0:0:1]"
+
+        let ranked = [fast, otherPort, selected, ipv6, ipv6Variant]
+        #expect(HarborProxyNodeDeduplication.onePerAddress(ranked).map(\.id) == ["fast", "other-port", "ipv6"])
+        #expect(HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: ["selected", "fast"]).map(\.id)
+            == ["other-port", "selected", "ipv6"])
+        #expect(HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: ["missing", "ipv6-variant"]).map(\.id)
+            == ["fast", "other-port", "ipv6-variant"])
+    }
+
     @Test("Combined catalog coalesces a shared endpoint without removing its subscription membership")
     func duplicateSubscriptionMembership() {
         let first = HarborProxyNode(id: "one", name: "first", protocolName: "vless",

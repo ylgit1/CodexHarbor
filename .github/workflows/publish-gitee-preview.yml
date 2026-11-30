@@ -1,0 +1,68 @@
+name: Publish and verify Codex Harbor v0.1.40 preview
+
+on:
+  push:
+    branches: [publish-v0.1.40-preview-gitee]
+
+permissions:
+  contents: read
+
+env:
+  PREVIEW_TAG: v0.1.40-preview
+  SOURCE_COMMIT: 7f0f26f4b81eae9ced3cd3dd5103df01b46e9bdb
+  ASSET_NAME: Codex-Harbor-v0.1.40-local-arm64.dmg
+  EXPECTED_SHA256: aa470d471804524833c22fdd67241973b63470fe4fd4548656739b49ffd8877f
+  SOURCE_ARCHIVE_SHA256: e7c596b37ff27ec487d19b1920f73e0c97a78067ea35766530ee9659ade72711
+  CHECKSUM_FILE_SHA256: b9cfe19cf78f947362c5bbbcaa32f56ab640a71ee511020c8de7bc8935739a24
+
+jobs:
+  gitee:
+    if: github.repository == 'ylgit1/CodexHarbor' && github.actor == 'ylgit1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Download the tagged GitHub preview
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/harbor-preview"
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$PREVIEW_TAG" --jq '.object.sha')" == "$SOURCE_COMMIT" ]]
+          [[ "$(gh release view "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease --jq '.isDraft == false and .isPrerelease == true')" == true ]]
+          gh release download "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET_NAME" --pattern SHA256SUMS --pattern Mihomo-v1.19.33-source.tar.gz --dir "$RUNNER_TEMP/harbor-preview"
+          gh release view "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq '.body' > "$RUNNER_TEMP/harbor-preview/release-notes.md"
+      - name: Publish and verify Gitee attachments
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: python3 .github/scripts/publish-gitee-preview.py
+
+  clean-mac:
+    if: github.repository == 'ylgit1/CodexHarbor' && github.actor == 'ylgit1'
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify installation copy and proxy helper without the signing certificate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CODEX_HARBOR_EXPECTED_VERSION: 0.1.40
+        run: |
+          set -euo pipefail
+          [[ "$(uname -m)" == arm64 ]]
+          if /usr/bin/security find-certificate -c 'Codex Harbor Local Code Signing d796b8ef' >/dev/null 2>&1; then
+            echo "::error::The test Mac already has the local signing certificate."
+            exit 1
+          fi
+          destination="$RUNNER_TEMP/harbor-preview"
+          mkdir -p "$destination"
+          gh release download "$PREVIEW_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ASSET_NAME" --pattern SHA256SUMS --dir "$destination"
+          (cd "$destination" && /usr/bin/shasum -a 256 -c SHA256SUMS)
+          [[ "$(cut -d ' ' -f 1 "$destination/SHA256SUMS")" == "$EXPECTED_SHA256" ]]
+          CODEX_HARBOR_EXPECTED_COMMIT="$(printf '%.12s' "$SOURCE_COMMIT")" /bin/zsh Scripts/verify-dmg.sh "$destination/$ASSET_NAME"

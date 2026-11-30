@@ -15,11 +15,16 @@ let package = Package(
         .executable(name: "HarborProxySelfTest", targets: ["HarborProxySelfTest"]),
         .executable(name: "HarborProxyIPCFixture", targets: ["HarborProxyIPCFixture"])
     ],
+    dependencies: [
+        .package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2")
+    ],
     targets: [
         .target(
             name: "CodexHarborCore",
+            dependencies: [.product(name: "Yams", package: "Yams")],
             linkerSettings: [
                 .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration"),
                 .linkedLibrary("sqlite3")
             ]
         ),
@@ -33,7 +38,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "CodexHarbor",
-            dependencies: ["CodexHarborCore", "ChatGPTBridgeCore"],
+            dependencies: ["CodexHarborCore", "ChatGPTBridgeCore", "HarborProxyRuntime"],
             resources: [.process("Resources/ProxyFlags")]
         ),
         .executableTarget(

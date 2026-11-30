@@ -32,18 +32,10 @@ package final class HarborProxyAgentRuntime {
         var cooling = false
     }
 
-    private struct DetachedFallback {
-        let grant: HarborDetachedFallbackGrant
-        let constraint: HarborProxyFallbackPolicy.ExitConstraint
-        let epoch: UInt64
-        var remaining: [HarborProxyNode]
-        var nextAttempt = ContinuousClock.now
-    }
-
-    private var detachedFallback: DetachedFallback?
     private let root: URL
     private let isolatedVerification: (@MainActor (Int) async -> Bool)?
     private let isolatedSwitchVerification: (@MainActor (Int, UUID) async -> Bool)?
+    private let isolatedSystemProxyRelease: (@MainActor (Int) -> Void)?
     private var journalURL: URL { root.appendingPathComponent("proxy-agent-journal.json") }
     private var activeMarker: URL { root.appendingPathComponent("proxy-agent-active") }
 
@@ -51,29 +43,32 @@ package final class HarborProxyAgentRuntime {
         root = HarborProxyAgentConstants.root
         isolatedVerification = nil
         isolatedSwitchVerification = nil
+        isolatedSystemProxyRelease = nil
     }
 
-    /// Internal test seam, not exposed by the executable, environment or XPC.
-    /// Tests must supply a newly-created private temporary directory.
+    /// Tests use private temporary directories and never access the live runtime.
     init(isolatedRoot: URL, verification: @escaping @MainActor (Int) async -> Bool,
-         switchVerification: (@MainActor (Int, UUID) async -> Bool)? = nil) {
+         switchVerification: (@MainActor (Int, UUID) async -> Bool)? = nil,
+         systemProxyRelease: (@MainActor (Int) -> Void)? = nil) {
         root = isolatedRoot
         isolatedVerification = verification
         isolatedSwitchVerification = switchVerification
+        isolatedSystemProxyRelease = systemProxyRelease
     }
 
-    func recoveryCycleForTesting() async {
+    func recoveryCycleForTesting(networkAvailable: Bool? = nil) async {
         guard isolatedVerification != nil else { return }
+        if let networkAvailable { networkOnline = networkAvailable }
         await tick()
     }
 
-    /// Model loss of the resident listener while preserving journal/engines.
-    /// Unlike actual process death this does not exercise launchd or XPC.
+    /// Simulates loss of the listeners while retaining the recovery journal.
     func releaseListenersForTesting() {
         guard isolatedVerification != nil else { return }
         for gateway in gateways.values { gateway.stop() }
         gateways.removeAll()
     }
+
     private let fm = FileManager.default
     private var journal = Journal()
     private var gateways: [Int: HarborLocalProxyGateway] = [:]
@@ -90,11 +85,37 @@ package final class HarborProxyAgentRuntime {
     private var defaultRouteFingerprint: String?
     private var recoveryGeneration: UInt64 = 0
     private var busy = false
+    private var starting = true
     private var startupError: String?
     private var restartSuppressed = false
     private var idleSince: Date?
+    private lazy var mihomoResident = HarborMihomoResidentCore(executable: executable(.mihomo), root: root)
+    private var mihomoRecoveryError: String?
+    private var repairingDeadSystemProxy = false
+    private var deadSystemProxyRetryAfter = ContinuousClock.now
+    private var mihomoRecoveryAfter = ContinuousClock.now
+    private var catalogTransfer: HarborProxyCatalogTransfer?
+
+    private var legacyRuntimeEmpty: Bool {
+        journal.ports.isEmpty && journal.engines.isEmpty &&
+            (journal.pendingLaunches ?? [:]).isEmpty && gateways.isEmpty
+    }
+
+    private func residentSnapshot() -> HarborMihomoResidentSnapshot? {
+        guard mihomoResident.hasState || mihomoResident.operationInProgress else { return nil }
+        let state = mihomoResident.snapshot
+        return .init(pid: state?.pid, httpPort: state?.httpPort ?? mihomoResident.intendedPort,
+                     selectedID: state?.selectedID, ready: state != nil,
+                     operationInProgress: mihomoResident.operationInProgress,
+                     recoveryError: mihomoRecoveryError,
+                     selectedEndpointSignature: state?.selectedEndpointSignature,
+                     catalogRevision: state?.catalogRevision, routingPolicy: state?.routingPolicy,
+                     auxiliaryRouteID: state?.auxiliaryRouteID, automaticCandidateCount: state?.automaticCandidateCount,
+                     automaticNodeID: state?.automaticNodeID, requestedAutomaticIDs: state?.requestedAutomaticIDs)
+    }
 
     package func start() async {
+        defer { starting = false }
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var info = stat()
@@ -124,36 +145,37 @@ package final class HarborProxyAgentRuntime {
                     throw Failure.invalidJournal
                 }
             }
-            // A damaged candidate must not prevent a valid committed route
-            // from reclaiming its fixed listeners. Keep unresolved intents.
-            journal.starts = journal.starts.filter { (0..<300).contains(Date.now.timeIntervalSince($0)) }
-            if !journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty {
-                journal.starts.append(.now)
-                restartSuppressed = journal.starts.count > 3
-            }
-            // Count the restart before touching any unresolved child.
-            try persist()
-            try? await recoverPendingLaunches()
-            try? await recoverPendingRestarts()
-            for port in journal.ports.sorted() {
-                guard (1024...65534).contains(port) else { throw Failure.invalidJournal }
-                let gateway = try HarborLocalProxyGateway(httpPort: port)
-                gateways[port] = gateway
-                do {
-                    try await gateway.start()
-                    // A recovered process or journal is not proof of a
-                    // usable route. Verify again before accepting new flows.
-                    healthy[port] = false
-                } catch {
+            if mihomoResident.hasState {
+                guard legacyRuntimeEmpty else { throw Failure.invalidJournal }
+                await recoverMihomoResident()
+                try persist()
+            } else if isolatedVerification != nil {
+                journal.starts = journal.starts.filter { (0..<300).contains(Date.now.timeIntervalSince($0)) }
+                if !journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty {
+                    journal.starts.append(.now)
+                    restartSuppressed = journal.starts.count > 3
+                }
+                // Count the restart before touching any unresolved child.
+                try persist()
+                try? await recoverPendingLaunches()
+                try? await recoverPendingRestarts()
+                for port in journal.ports.sorted() {
+                    guard (1024...65534).contains(port) else { throw Failure.invalidJournal }
+                    let gateway = try HarborLocalProxyGateway(httpPort: port)
+                    gateways[port] = gateway
+                    try? await gateway.start()
+                    // Verify the route again before accepting new flows.
                     healthy[port] = false
                 }
+                try persist()
             }
-            try persist()
         } catch {
             startupError = "JOURNAL_RECOVERY_FAILED"
             // Do not repeatedly relaunch a corrupt journal. Leave the
             // records intact for a deliberate recovery operation.
-            try? fm.removeItem(at: activeMarker)
+            if isolatedVerification != nil || !HarborSystemProxy.hasBackup {
+                try? fm.removeItem(at: activeMarker)
+            }
         }
 
         guard isolatedVerification == nil else { return }
@@ -169,7 +191,7 @@ package final class HarborProxyAgentRuntime {
         pathMonitor = monitor
         Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                do { try await Task.sleep(for: .seconds(HarborProxyHealthPolicy.livenessInterval)) } catch { return }
                 guard let self else { return }
                 await self.tick()
             }
@@ -179,12 +201,14 @@ package final class HarborProxyAgentRuntime {
     func clientConnected(_ id: UUID, now: ContinuousClock.Instant = .now) {
         if controllerLease.renew(id, now: now) {
             recoveryGeneration &+= 1
-            detachedFallback = nil
         }
         idleSince = nil
     }
 
-    func clientDisconnected(_ id: UUID) { controllerLease.disconnect(id) }
+    func clientDisconnected(_ id: UUID) {
+        controllerLease.disconnect(id)
+        if catalogTransfer?.owner == id { catalogTransfer = nil }
+    }
     private var hasLiveController: Bool { controllerLease.liveCount() > 0 }
 
     private func networkChanged(_ online: Bool, fingerprint: String) {
@@ -193,7 +217,6 @@ package final class HarborProxyAgentRuntime {
         networkOnline = online
         pathFingerprint = fingerprint
         defaultRouteFingerprint = route
-        detachedFallback = nil
         networkEpoch &+= 1
         recoveryGeneration &+= 1
         recovery.removeAll()
@@ -220,23 +243,57 @@ package final class HarborProxyAgentRuntime {
         guard request.version == HarborProxyAgentConstants.protocolVersion else {
             return .init(errorCode: "PROTOCOL_VERSION_MISMATCH")
         }
+        guard !starting else { return .init(errorCode: "AGENT_STARTING") }
         if let sessionID { clientConnected(sessionID) }
         // Heartbeats require no disk I/O and are answered even while a
         // recovery or switch is awaiting work.
         if case .heartbeat = request.command { return .init(errorCode: startupError) }
-        refreshDefaultRoute()
+        // Resident Selector/Delay API calls do not need macOS route
+        // refresh or the legacy candidate-health transaction.
         if case .inspect = request.command {
             if let startupError { return .init(errorCode: startupError, snapshot: snapshot()) }
             return .init(snapshot: snapshot())
         }
         guard startupError == nil else { return .init(errorCode: startupError) }
+        if catalogTransfer?.expired() == true { catalogTransfer = nil }
+        switch request.command {
+        case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
+            guard let sessionID else { return .init(errorCode: "INVALID_REQUEST") }
+            return await handleCatalogTransfer(request.command, owner: sessionID)
+        default: break
+        }
+        switch request.command {
+        case .startMihomoResident, .updateMihomoResident, .updateMihomoRouting:
+            guard catalogTransfer == nil else { return .init(errorCode: "CATALOG_TRANSFER_FAILED") }
+        case .stopMihomoResident:
+            // Stopping must never wait for a staged directory upload.
+            catalogTransfer = nil
+        default: break
+        }
+        switch request.command {
+        case .startMihomoResident, .selectMihomoResident, .selectMihomoCompatibility, .updateMihomoResident,
+             .updateMihomoRouting, .setMihomoLoginResume, .delayMihomoResident, .inspectMihomoRoutes, .stopMihomoResident:
+            return await handleMihomoResident(request.command)
+        default:
+            guard !mihomoResident.hasState, !mihomoResident.operationInProgress else {
+                return .init(errorCode: "RESIDENT_RUNTIME_ACTIVE", snapshot: snapshot())
+            }
+        }
+        refreshDefaultRoute()
         guard !busy else { return .init(errorCode: "RUNTIME_BUSY", snapshot: snapshot()) }
         busy = true
         defer { busy = false }
         do {
             switch request.command {
             case .inspect, .heartbeat: break
-            case .grantDetachedFallback(let grant): try configureDetachedFallback(grant)
+            case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
+                throw Failure.invalidRecord
+            case .startMihomoResident, .selectMihomoResident, .selectMihomoCompatibility, .updateMihomoResident,
+                 .updateMihomoRouting, .setMihomoLoginResume, .delayMihomoResident, .inspectMihomoRoutes, .stopMihomoResident:
+                throw Failure.invalidRecord
+            case .grantDetachedFallback(let grant):
+                // Decode legacy requests, but never authorize automatic node changes.
+                guard grant == nil else { throw Failure.invalidRecord }
             case .openGateway(let port): try await openGateway(port)
             case .startEngine(let id, let kind, let port, let data, let dependencies):
                 try await startEngine(id: id, kind: kind, port: port, data: data, dependencies: dependencies)
@@ -262,7 +319,6 @@ package final class HarborProxyAgentRuntime {
                 guard let gateway = gateways[port] else { throw Failure.unknownGateway }
                 gateway.closeConnections(backendID: backendID)
             case .stopGateway(let port):
-                detachedFallback = nil
                 try stopGateway(port)
             case .stopEngine(let id):
                 if journal.pendingLaunches?[id] != nil { try await recoverPendingLaunches() }
@@ -276,6 +332,149 @@ package final class HarborProxyAgentRuntime {
             return .init(errorCode: failure.rawValue, snapshot: snapshot())
         } catch {
             return .init(errorCode: "RUNTIME_OPERATION_FAILED", snapshot: snapshot())
+        }
+    }
+
+    private func handleCatalogTransfer(_ command: HarborProxyAgentCommand, owner: UUID) async -> HarborProxyAgentReply {
+        do {
+            switch command {
+            case .beginCatalogTransfer(let id, let length, let digest):
+                guard catalogTransfer == nil else { throw Failure.resourceLimit }
+                catalogTransfer = try .init(id: id, owner: owner, length: length, digest: digest)
+            case .appendCatalogTransfer(let id, let offset, let chunk):
+                guard catalogTransfer?.id == id, catalogTransfer?.owner == owner else { throw Failure.invalidRecord }
+                do { try catalogTransfer?.append(offset: offset, chunk: chunk) }
+                catch { catalogTransfer = nil; throw error }
+            case .finishCatalogTransfer(let id):
+                guard let staged = catalogTransfer, staged.id == id, staged.owner == owner else { throw Failure.invalidRecord }
+                catalogTransfer = nil
+                let final = try staged.finish()
+                return await handleMihomoResident(final)
+            case .abortCatalogTransfer(let id):
+                guard catalogTransfer?.id == id, catalogTransfer?.owner == owner else { throw Failure.invalidRecord }
+                catalogTransfer = nil
+            default: throw Failure.invalidRecord
+            }
+            return .init()
+        } catch {
+            return .init(errorCode: "CATALOG_TRANSFER_FAILED")
+        }
+    }
+
+    /// Resident commands share the authenticated endpoint but not the
+    /// legacy candidate transaction. Delay requests may overlap a switch.
+    private func handleMihomoResident(_ command: HarborProxyAgentCommand) async -> HarborProxyAgentReply {
+        guard !repairingDeadSystemProxy else {
+            return .init(errorCode: "SYSTEM_PROXY_REPAIR_IN_PROGRESS", snapshot: snapshot())
+        }
+        guard !busy, legacyRuntimeEmpty else {
+            return .init(errorCode: "LEGACY_RUNTIME_ACTIVE", snapshot: snapshot())
+        }
+        do {
+            switch command {
+            case .startMihomoResident(let nodes, let id, let port, let controllerPort, let rules, let forced, let hosts,
+                                      let relayRoute, let resumeAtLogin, let directDomains, let directMode, let requestedIDs):
+                guard !mihomoResident.hasState, !mihomoResident.operationInProgress else {
+                    return .init(errorCode: "RESIDENT_RUNTIME_ACTIVE", snapshot: snapshot())
+                }
+                guard !fm.fileExists(atPath: root.appendingPathComponent("active-process.json").path),
+                      !fm.fileExists(atPath: root.appendingPathComponent("legacy-migration.json").path),
+                      !systemReferences(port) else { throw Failure.invalidRecord }
+                // Write the existing launchd keep-alive marker before spawn.
+                // No system proxy change is performed by this RPC.
+                if !fm.fileExists(atPath: activeMarker.path) {
+                    try atomicWrite(Data("active".utf8), to: activeMarker)
+                }
+                do {
+                    try await mihomoResident.start(nodes: nodes, selectedID: id, httpPort: port,
+                        controllerPort: controllerPort, ruleMode: rules, forcedDomains: forced,
+                        localHostAddresses: hosts, relayRoute: relayRoute,
+                        resumeAtLogin: isolatedVerification != nil && resumeAtLogin == true,
+                        directDomains: directDomains, directMode: directMode, requestedAutomaticIDs: requestedIDs)
+                } catch {
+                    try? persist()
+                    throw error
+                }
+                mihomoRecoveryError = nil
+                try persist()
+                mihomoResident.scheduleAutomaticProbe()
+            case .selectMihomoResident(let id, let closeOld):
+                let result = try await mihomoResident.select(id: id, closeOld: closeOld)
+                switch result {
+                case .selected:
+                    mihomoResident.scheduleAutomaticProbe()
+                    return .init(snapshot: snapshot())
+                case .superseded:
+                    return .init(snapshot: snapshot(), selectionSuperseded: true)
+                case .failed:
+                    return .init(errorCode: "RESIDENT_SELECTION_FAILED", snapshot: snapshot())
+                }
+            case .selectMihomoCompatibility(let node, let closeOld, let relayRoute):
+                let result = try await mihomoResident.selectCompatibility(node: node, closeOld: closeOld, relayRoute: relayRoute)
+                switch result {
+                case .selected:
+                    return .init(snapshot: snapshot())
+                case .superseded:
+                    return .init(snapshot: snapshot(), selectionSuperseded: true)
+                case .failed:
+                    return .init(errorCode: "RESIDENT_SELECTION_FAILED", snapshot: snapshot())
+                }
+            case .updateMihomoResident(let nodes, let requestedIDs):
+                try await mihomoResident.update(nodes: nodes, requestedAutomaticIDs: requestedIDs)
+                mihomoResident.scheduleAutomaticProbe()
+            case .updateMihomoRouting(let policy):
+                try await mihomoResident.updateRouting(policy)
+            case .setMihomoLoginResume(let enabled):
+                try mihomoResident.setResumeAtLogin(isolatedVerification != nil && enabled)
+            case .delayMihomoResident(let id, let timeout, let signature, let target):
+                guard (100...20000).contains(timeout),
+                      let url = HarborProxyRealPingTarget.validatedHTTPS(target ?? HarborProxyRealPingTarget.defaultURL.absoluteString)
+                else { throw Failure.invalidRecord }
+                let delay = try await mihomoResident.delay(id: id, url: url,
+                    timeoutMilliseconds: timeout, expectedStatus: url.path == "/generate_204" ? 204 : nil,
+                    endpointSignature: signature)
+                return .init(count: delay)
+            case .inspectMihomoRoutes:
+                return try await .init(routes: mihomoResident.inspectActiveRoutes())
+            case .stopMihomoResident:
+                guard let port = mihomoResident.intendedPort,
+                      isolatedVerification != nil || !systemReferences(port) else {
+                    throw Failure.systemProxyReference
+                }
+                try await mihomoResident.stop()
+                mihomoRecoveryError = nil
+                try persist()
+            default: throw Failure.invalidRecord
+            }
+            return .init(snapshot: snapshot())
+        } catch let failure as HarborMihomoResidentCore.DelayFailure {
+            return .init(errorCode: failure.rawValue)
+        } catch let failure as Failure {
+            return .init(errorCode: failure.rawValue, snapshot: snapshot())
+        } catch {
+            // Never forward configuration contents or raw core errors.
+            NSLog("HarborProxy resident: operation failed (%@)", String(reflecting: type(of: error)))
+            return .init(errorCode: "RESIDENT_OPERATION_FAILED", snapshot: snapshot())
+        }
+    }
+
+    private func recoverMihomoResident() async {
+        guard mihomoResident.hasState, !mihomoResident.operationInProgress,
+              mihomoResident.snapshot == nil, mihomoRecoveryError != "RESIDENT_RESTART_LIMIT",
+              .now >= mihomoRecoveryAfter else { return }
+        mihomoRecoveryAfter = .now + .seconds(10)
+        do {
+            try await mihomoResident.recover(restartIfMissing: isolatedVerification != nil || hasLiveController)
+            if mihomoResident.loginResumeSuppressed, let port = mihomoResident.intendedPort {
+                if isolatedVerification == nil, HarborSystemProxy.hasBackup { _ = try await HarborSystemProxy.restore() }
+                guard !systemReferences(port) else { throw Failure.systemProxyReference }
+                try await mihomoResident.stop()
+            }
+            mihomoRecoveryError = nil
+        } catch HarborMihomoResidentCore.RecoveryFailure.restartLimit {
+            mihomoRecoveryError = "RESIDENT_RESTART_LIMIT"
+        } catch {
+            mihomoRecoveryError = "RESIDENT_RECOVERY_FAILED"
         }
     }
 
@@ -327,6 +526,7 @@ package final class HarborProxyAgentRuntime {
     /// may retry the same ID without creating a second engine.
     private func startEngine(id: UUID, kind: HarborProxyAgentEngineKind, port: Int,
                              data: Data, dependencies: Set<UUID>) async throws {
+        guard kind == .mihomo, dependencies.isEmpty else { throw Failure.invalidRecord }
         let digest = Data(SHA256.hash(data: data))
         if let existing = journal.engines[id] {
             guard existing.kind == kind, existing.port == port,
@@ -338,13 +538,7 @@ package final class HarborProxyAgentRuntime {
             return
         }
         guard (18200...19398).contains(port), data.count <= 512 * 1024,
-              configurationValid(data, kind: kind, port: port),
-              dependencies.count <= 1, !dependencies.contains(id),
-              dependencies.allSatisfy({ dependency in
-                  guard let base = journal.engines[dependency] else { return false }
-                  return base.kind == .xray && base.dependencyIDs.isEmpty && base.identity.isCurrent
-                      && configurationValid(base)
-              }) else { throw Failure.invalidRecord }
+              configurationValid(data, kind: kind, port: port) else { throw Failure.invalidRecord }
         let pending = journal.pendingLaunches ?? [:]
         guard pending[id] == nil, journal.engines.count + pending.count < 6,
               journal.ports.allSatisfy({ abs($0 - port) > 1 }),
@@ -375,7 +569,7 @@ package final class HarborProxyAgentRuntime {
                 }
             }
             try atomicWrite(data, to: paths.file)
-            configure(process, kind: kind, file: paths.file, directory: paths.directory)
+            configureMihomo(process, file: paths.file, directory: paths.directory)
             try process.run()
             children[id] = process
             guard let identity = HarborProcessIdentity.capture(pid: process.processIdentifier),
@@ -408,15 +602,15 @@ package final class HarborProxyAgentRuntime {
         }
     }
 
-    private func configure(_ process: Process, kind: HarborProxyAgentEngineKind, file: URL, directory: URL) {
-        process.executableURL = executable(kind)
+    private func configureMihomo(_ process: Process, file: URL, directory: URL) {
+        process.executableURL = root.appendingPathComponent("mihomo")
         process.currentDirectoryURL = directory
-        process.arguments = kind == .xray ? ["run", "-config", file.path] : ["-d", directory.path, "-f", file.path]
+        process.arguments = ["-d", directory.path, "-f", file.path]
         var environment = ProcessInfo.processInfo.environment
         for key in Array(environment.keys) where ["http_proxy", "https_proxy", "all_proxy", "no_proxy"].contains(key.lowercased()) {
             environment.removeValue(forKey: key)
         }
-        environment["XRAY_LOCATION_ASSET"] = root.path
+        environment.removeValue(forKey: "XRAY_LOCATION_ASSET")
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
@@ -484,15 +678,20 @@ package final class HarborProxyAgentRuntime {
                         mayCommit: () -> Bool) async throws {
         guard let gateway = gateways[port], gateway.isReady else { throw Failure.unknownGateway }
         guard !route.nodeID.isEmpty, route.nodeID.utf8.count <= 256,
-              route.endpointSignature.utf8.count == 64, route.engines.count == (route.underlayID == nil ? 1 : 2),
+              route.endpointSignature.utf8.count == 64, route.engines.count == 1, route.underlayID == nil,
+              route.nativeUnderlaySignature.map({ signature in
+                  signature.utf8.count == 64 && signature.utf8.allSatisfy {
+                      (48...57).contains($0) || (97...102).contains($0)
+                  } && route.underlayID == nil && route.warpEndpoint == nil &&
+                      route.underlayNodeID.map { !$0.isEmpty && $0 != route.nodeID && $0.utf8.count <= 256 } == true
+              }) ?? true,
               route.forcedDomains.count <= 256, route.localHostAddresses.count <= 256 else {
             throw Failure.invalidRecord
         }
         let records = Dictionary(grouping: route.engines, by: \.id)
         guard records.values.allSatisfy({ $0.count == 1 }),
               let primary = records[route.primaryID]?.first,
-              primary.dependencyIDs == Set(route.underlayID.map { [$0] } ?? []),
-              route.underlayID == nil || records[route.underlayID!]?.first?.dependencyIDs.isEmpty == true else {
+              primary.kind == .mihomo, primary.dependencyIDs.isEmpty else {
             throw Failure.invalidRecord
         }
         for record in route.engines {
@@ -511,70 +710,54 @@ package final class HarborProxyAgentRuntime {
                 guard !other.engines.contains(where: { $0.id == record.id }) else { throw Failure.engineInUse }
             }
         }
-        let previous = journal.routes[port]
-        let previousActive = gateway.activeBackendID
-        let previousHealth = healthy[port]
         let epoch = networkEpoch
         let target = try backend(route)
-        let observing = previousActive != target.id || healthy[port] != true
+        let changing = gateway.activeBackendID != target.id || healthy[port] != true
         guard networkOnline, mayCommit() else { throw Failure.switchUnverified }
 
-        func revert() throws {
-            if let previousActive, let previous, previous.primaryID == previousActive, routeAlive(previous) {
-                do {
-                    try gateway.route(to: backend(previous), closeOldConnections: true)
-                    healthy[port] = epoch == networkEpoch ? previousHealth : false
-                } catch {
-                    gateway.suspendRouting(closeExisting: true)
-                    healthy[port] = false
-                    throw Failure.switchRollbackFailed
-                }
-            } else {
-                gateway.suspendRouting(closeExisting: true)
-                healthy[port] = false
-                if previousActive != nil { throw Failure.switchRollbackFailed }
-            }
-        }
-
-        // The journal still points to the last verified route during the
-        // trial. The previous engine cannot be retired while this RPC is
-        // busy, and if the agent dies its journal recovers the previous route.
-        if observing {
-            try gateway.route(to: target)
-            let verified = await observeSwitch(port: port, backendID: target.id)
+        var verifiedAt = lastHealth[port] ?? .now
+        if changing {
+            let verified = await verifyCandidate(port: port, record: primary)
             refreshDefaultRoute()
             guard verified, !Task.isCancelled, networkOnline, epoch == networkEpoch, mayCommit(),
-                  gateway.activeBackendID == target.id, routeAlive(route) else {
-                try revert()
-                throw Failure.switchUnverified
-            }
+                  gateway.isReady, routeAlive(route) else { throw Failure.switchUnverified }
+            verifiedAt = .now
         }
+
+        // Until the candidate has passed, new traffic still uses the old
+        // route. Persist the verified intent, then change the one forwarding
+        // target without another network round trip or a listener restart.
         let oldJournal = journal
         journal.routes[port] = route
         journal.suspendedPorts?.remove(port)
         do { try persist() } catch {
             journal = oldJournal
-            if observing { try revert() }
             throw Failure.persistenceFailed
         }
-        if closeOld, let previousActive, previousActive != target.id {
-            gateway.closeConnections(backendID: previousActive)
+        if changing {
+            do {
+                try gateway.route(to: target, closeOldConnections: closeOld)
+            } catch {
+                journal = oldJournal
+                do { try persist() } catch {
+                    gateway.suspendRouting(closeExisting: true)
+                    healthy[port] = false
+                    throw Failure.switchRollbackFailed
+                }
+                throw Failure.switchUnverified
+            }
         }
         healthy[port] = true
-        lastHealth[port] = .now
-        lastProbe[route.primaryID] = .now
+        lastHealth[port] = verifiedAt
+        lastProbe[route.primaryID] = verifiedAt
         recovery.removeValue(forKey: route.primaryID)
     }
 
-    private func observeSwitch(port: Int, backendID: UUID) async -> Bool {
-        if let isolatedSwitchVerification { return await isolatedSwitchVerification(port, backendID) }
-        if let isolatedVerification { return await isolatedVerification(port) }
-        // Keep both generations alive briefly before exercising the fixed
-        // listener itself. Parallel protocols + two 3s targets fit the IPC deadline.
-        do { try await Task.sleep(for: .seconds(2)) } catch { return false }
-        guard gateways[port]?.activeBackendID == backendID else { return false }
-        async let http = probe(port: port, scheme: "http", seconds: 3)
-        async let socks = probe(port: port + 1, scheme: "socks5h", seconds: 3)
+    private func verifyCandidate(port: Int, record: HarborProxyAgentEngineRecord) async -> Bool {
+        if let isolatedSwitchVerification { return await isolatedSwitchVerification(port, record.id) }
+        if let isolatedVerification { return await isolatedVerification(record.port) }
+        async let http = probe(port: record.port, scheme: "http", seconds: 4)
+        async let socks = probe(port: record.port + 1, scheme: "socks5h", seconds: 4)
         let (httpOK, socksOK) = await (http, socks)
         return httpOK && socksOK
     }
@@ -587,7 +770,6 @@ package final class HarborProxyAgentRuntime {
         }
         guard route.observedExitIP != address else { return }
         let previous = journal
-        if detachedFallback?.grant.primaryID == backendID { detachedFallback = nil }
         route.observedExitIP = address
         journal.routes[port] = route
         do { try persist() } catch { journal = previous; throw Failure.persistenceFailed }
@@ -763,8 +945,17 @@ package final class HarborProxyAgentRuntime {
                   document["allow-lan"] as? Bool == false, document["bind-address"] as? String == "127.0.0.1",
                   document["port"] as? Int == port, document["socks-port"] as? Int == port + 1,
                   let proxies = document["proxies"] as? [[String: Any]],
-                  proxies.allSatisfy({ ["openvpn", "masque", "socks5"].contains($0["type"] as? String ?? "")
+                  !proxies.isEmpty, proxies.count <= 2,
+                  proxies.allSatisfy({ ["openvpn", "masque", "socks5", "wireguard", "vless", "vmess", "trojan", "ss"].contains($0["type"] as? String ?? "")
                       && $0["skip-cert-verify"] as? Bool != true }) else { return false }
+            if proxies.count == 2 {
+                guard proxies[0]["type"] as? String == "openvpn",
+                      proxies[0]["name"] as? String == "selected",
+                      let dialer = proxies[0]["dialer-proxy"] as? String,
+                      ["underlay", "warp"].contains(dialer),
+                      proxies[1]["name"] as? String == dialer,
+                      proxies[1]["dialer-proxy"] == nil else { return false }
+            } else if proxies[0]["dialer-proxy"] != nil { return false }
         }
         return true
     }
@@ -795,7 +986,8 @@ package final class HarborProxyAgentRuntime {
             primaryID: route.primaryID, underlayID: route.underlayID, underlayNodeID: route.underlayNodeID,
             warpEndpoint: route.warpEndpoint, ruleMode: route.ruleMode, forcedDomains: route.forcedDomains,
             localHostAddresses: route.localHostAddresses, observedExitIP: route.observedExitIP,
-            engines: route.engines.compactMap { journal.engines[$0.id] })
+            engines: route.engines.compactMap { journal.engines[$0.id] },
+            nativeUnderlaySignature: route.nativeUnderlaySignature)
     }
 
     private func snapshot() -> HarborProxyAgentSnapshot {
@@ -804,7 +996,9 @@ package final class HarborProxyAgentRuntime {
                   route: journal.routes[port].map(refreshedRoute), healthy: healthy[port] == true,
                   lastHealth: lastHealth[port], routingBackendID: gateways[port]?.activeBackendID)
         }, engines: Array(journal.engines.values),
-            pendingLaunchPorts: (journal.pendingLaunches ?? [:]).mapValues(\.port), operationInProgress: busy)
+            pendingLaunchPorts: (journal.pendingLaunches ?? [:]).mapValues(\.port), operationInProgress: busy,
+            verifiesCandidatesBeforeSwitch: true, supportsMihomoResident: true,
+            mihomoResident: residentSnapshot(), supportsMihomoIdleStart: true, supportsProbeTarget: true)
     }
 
     private func persist() throws {
@@ -813,7 +1007,7 @@ package final class HarborProxyAgentRuntime {
         guard data.count <= 1_048_576 else { throw Failure.persistenceFailed }
         let marker = activeMarker
         let needsKeepAlive = !restartSuppressed &&
-            (!journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty)
+            (!journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty || mihomoResident.hasState || mihomoResident.operationInProgress)
         let hadMarker = fm.fileExists(atPath: marker.path)
         // Create the restart marker before the journal commit. After the
         // atomic rename succeeds, marker cleanup is best-effort and cannot
@@ -905,13 +1099,14 @@ package final class HarborProxyAgentRuntime {
 
     private func restartEngine(_ id: UUID) async -> Bool {
         guard var record = journal.engines[id], configurationValid(record),
+              record.kind == .mihomo, record.dependencyIDs.isEmpty,
               journal.pendingRestarts?.contains(id) != true, !record.identity.isCurrent,
               !HarborLoopbackTCP.isListening(record.port), !HarborLoopbackTCP.isListening(record.port + 1) else { return false }
         let beforeIntent = journal
         journal.pendingRestarts = (journal.pendingRestarts ?? []).union([id])
         do { try persist() } catch { journal = beforeIntent; return false }
         let process = Process()
-        configure(process, kind: record.kind, file: URL(fileURLWithPath: record.configurationPath),
+        configureMihomo(process, file: URL(fileURLWithPath: record.configurationPath),
                   directory: URL(fileURLWithPath: record.directoryPath))
         do {
             try process.run()
@@ -951,22 +1146,103 @@ package final class HarborProxyAgentRuntime {
         return true
     }
 
-    private func probe(port: Int, scheme: String, seconds: Int = 6) async -> Bool {
-        for target in ["https://www.gstatic.com/generate_204", "https://example.com/"] {
-            let result = try? await HarborProxyCommand.run(URL(fileURLWithPath: "/usr/bin/curl"),
-                arguments: ["--disable", "--silent", "--fail", "--max-time", String(seconds), "--max-filesize", "16384",
-                    "--proto", "=https", "--proxy", "\(scheme)://127.0.0.1:\(port)", "--noproxy", "",
-                    "--output", "/dev/null", "--write-out", "%{http_code}", "--url", target],
-                timeout: TimeInterval(seconds) + 0.5, outputLimit: 32)
-            if let result, result.status == 0,
-               let code = Int(String(decoding: result.data, as: UTF8.self)),
-               (200..<300).contains(code), !target.hasSuffix("generate_204") || code == 204 { return true }
+    private func probe(port: Int, scheme: String, seconds: Int = 5) async -> Bool {
+        return await withTaskGroup(of: Bool.self) { group in
+            let targets = ["https://www.gstatic.com/generate_204", "https://example.com/"]
+            for (index, target) in targets.enumerated() {
+                group.addTask {
+                    if index > 0 {
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return false }
+                    }
+                    guard !Task.isCancelled else { return false }
+                    let result = try? await HarborProxyCommand.run(URL(fileURLWithPath: "/usr/bin/curl"),
+                        arguments: ["--disable", "--silent", "--fail", "--max-time", String(seconds), "--max-filesize", "16384",
+                            "--proto", "=https", "--proxy", "\(scheme)://127.0.0.1:\(port)", "--noproxy", "",
+                            "--output", "/dev/null", "--write-out", "%{http_code}", "--url", target],
+                        timeout: TimeInterval(seconds) + 0.5, outputLimit: 32)
+                    guard let result, result.status == 0,
+                          let code = Int(String(decoding: result.data, as: UTF8.self)),
+                          (200..<300).contains(code) else { return false }
+                    return !target.hasSuffix("generate_204") || code == 204
+                }
+            }
+            for await verified in group where verified {
+                group.cancelAll()
+                return true
+            }
+            return false
         }
-        return false
+    }
+
+    private func restoreFailedSystemProxy(port: Int) async {
+        guard networkOnline, !hasLiveController else { return }
+        if let isolatedSystemProxyRelease {
+            isolatedSystemProxyRelease(port)
+            return
+        }
+        guard isolatedVerification == nil, HarborSystemProxy.ownedHTTPPort == port else { return }
+        do {
+            if try await HarborSystemProxy.restoreFailedListener(port) {
+                NSLog("HarborProxy resident: restored managed system proxy after route failure")
+            }
+        } catch {
+            NSLog("HarborProxy resident: could not restore managed system proxy after route failure")
+        }
+    }
+
+    private func repairDeadSystemProxy(port: Int?) async {
+        guard !repairingDeadSystemProxy else { return }
+        if let port, HarborLoopbackTCP.isListening(port) || HarborLoopbackTCP.isListening(port + 1) {
+            return
+        }
+        if let isolatedSystemProxyRelease, let port {
+            isolatedSystemProxyRelease(port)
+            return
+        }
+        guard isolatedVerification == nil, HarborSystemProxy.hasBackup,
+              .now >= deadSystemProxyRetryAfter else { return }
+        deadSystemProxyRetryAfter = .now + .seconds(10)
+        repairingDeadSystemProxy = true
+        defer { repairingDeadSystemProxy = false }
+        do {
+            if try await HarborSystemProxy.restoreDeadManagedListener(port) {
+                NSLog("HarborProxy resident: released system settings for a dead listener")
+            }
+        } catch {
+            NSLog("HarborProxy resident: dead listener settings could not be restored; will retry")
+        }
     }
 
     private func tick() async {
-        guard startupError == nil, !busy else { return }
+        if catalogTransfer?.expired() == true { catalogTransfer = nil }
+        guard !starting, !busy, !repairingDeadSystemProxy else { return }
+        if startupError != nil {
+            await repairDeadSystemProxy(port: nil)
+            if isolatedVerification == nil, !HarborSystemProxy.currentUsesManagedListener {
+                try? fm.removeItem(at: activeMarker)
+            }
+            return
+        }
+        if mihomoResident.hasState || mihomoResident.operationInProgress {
+            guard !mihomoResident.operationInProgress else { return }
+            if mihomoResident.snapshot == nil {
+                if mihomoRecoveryError != "RESIDENT_RESTART_LIMIT" {
+                    await recoverMihomoResident()
+                    try? persist()
+                }
+                if mihomoResident.snapshot == nil, mihomoRecoveryError != nil || !hasLiveController {
+                    await repairDeadSystemProxy(port: mihomoResident.intendedPort)
+                }
+                return
+            }
+            // A locally healthy resident core remains selected. Detached
+            // WAN failures do not authorize changing the system proxy.
+            // No periodic external health probe is needed without a GUI.
+            await mihomoResident.maintainAuxiliary()
+            await mihomoResident.refreshAutomaticSelection()
+            mihomoResident.scheduleAutomaticProbe()
+            return
+        }
         busy = true
         defer { busy = false }
         if !hasLiveController && journal.ports.isEmpty && journal.engines.isEmpty && (journal.pendingLaunches ?? [:]).isEmpty {
@@ -976,6 +1252,10 @@ package final class HarborProxyAgentRuntime {
         }
         idleSince = nil
         guard !hasLiveController else { return } // The responsive UI coordinates live switching.
+        guard isolatedVerification != nil else {
+            await repairDeadSystemProxy(port: HarborSystemProxy.ownedHTTPPort)
+            return
+        }
         refreshDefaultRoute()
         let generation = recoveryGeneration
         let epoch = networkEpoch
@@ -1008,6 +1288,7 @@ package final class HarborProxyAgentRuntime {
             if !gateway.isReady {
                 healthy[port] = false
                 try? await gateway.start()
+                if !gateway.isReady { await restoreFailedSystemProxy(port: port) }
             }
             if journal.routes[port] == nil, !systemReferences(port) { try? stopGateway(port) }
         }
@@ -1049,6 +1330,8 @@ package final class HarborProxyAgentRuntime {
             for port in ports {
                 gateways[port]?.suspendRouting(closeExisting: true)
                 healthy[port] = false
+                await restoreFailedSystemProxy(port: port)
+                guard valid() else { return }
             }
             // Recovery uses the same verified configuration and ports; no
             // unapproved node, different network class or direct fallback.
@@ -1073,166 +1356,10 @@ package final class HarborProxyAgentRuntime {
             if verifiedRebuild && publishRecoveredRoute(route, ports: ports) {
                 recovery.removeValue(forKey: id)
             } else {
-                if state.policy.recoveryAttempts >= HarborProxyHealthPolicy.recoveryLimit,
-                   await tryDetachedFallback(route: route, ports: ports, valid: valid) {
-                    recovery.removeValue(forKey: id)
-                    continue
-                }
                 guard valid() else { return }
                 scheduleFailure(&state)
                 recovery[id] = state
             }
-        }
-    }
-
-    /// A detached grant is never written to disk. Reconnection, network
-    /// change, or an explicit stop revokes it synchronously.
-    private func configureDetachedFallback(_ grant: HarborDetachedFallbackGrant?) throws {
-        detachedFallback = nil
-        guard let grant else { return }
-        guard controllerLease.liveCount() == 1, networkOnline, pathFingerprint != nil, defaultRouteFingerprint != nil,
-              journal.ports.count == 1, journal.routes.count == 1,
-              let route = journal.routes.values.first, route.primaryID == grant.primaryID,
-              route.nodeID == grant.sourceNode.id,
-              route.endpointSignature == grant.sourceNode.endpointSignature,
-              let ip = route.observedExitIP,
-              let constraint = HarborProxyFallbackPolicy.ExitConstraint(evidence: grant.sourceEvidence, observedIP: ip),
-              !grant.candidates.isEmpty, grant.candidates.count <= 3,
-              Set(grant.candidates.map(\.id)).count == grant.candidates.count,
-              grant.candidates.allSatisfy({
-                  $0.id != route.nodeID && $0.protocolName == grant.sourceNode.protocolName
-                    && !HarborIndependentWARP.isBuiltIn($0)
-              }),
-              (route.underlayID == nil) == (grant.underlayNode == nil),
-              (route.warpEndpoint == nil) == (grant.warpAccount == nil)
-        else { throw Failure.invalidRecord }
-        if let base = grant.underlayNode {
-            guard let id = route.underlayID, route.underlayNodeID == base.id,
-                  let record = journal.engines[id], configurationValid(record),
-                  let bytes = try? privateRead(URL(fileURLWithPath: record.configurationPath), limit: 512 * 1024),
-                  let expected = try? HarborXrayConfig.make(node: base, httpPort: record.port,
-                      ruleMode: false, routeAllViaProxy: true),
-                  let actual = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                  let template = try? JSONSerialization.jsonObject(with: expected) as? [String: Any],
-                  let a = (actual["outbounds"] as? [[String: Any]])?.first(where: { $0["tag"] as? String == "proxy" }),
-                  let b = (template["outbounds"] as? [[String: Any]])?.first(where: { $0["tag"] as? String == "proxy" }),
-                  NSDictionary(dictionary: a).isEqual(to: b) else { throw Failure.invalidRecord }
-        }
-        if let account = grant.warpAccount { try account.validate() }
-        detachedFallback = DetachedFallback(grant: grant, constraint: constraint,
-            epoch: networkEpoch, remaining: grant.candidates)
-    }
-
-    private func detachedProtectedPorts() -> Set<Int> {
-        let ports = Array(journal.ports) + journal.engines.values.map(\.port)
-            + (journal.pendingLaunches ?? [:]).values.map(\.port)
-        return Set(ports.flatMap { [$0, $0 + 1] })
-    }
-
-    private func detachedPort() -> Int? {
-        let occupied = detachedProtectedPorts()
-        return stride(from: 18200, through: 19398, by: 2).first {
-            !occupied.contains($0) && !occupied.contains($0 + 1)
-                && !HarborLoopbackTCP.isListening($0) && !HarborLoopbackTCP.isListening($0 + 1)
-        }
-    }
-
-    /// One attempt per cooldown, with no direct or different-underlay
-    /// retry. The old route remains journaled until a new route is verified.
-    private func tryDetachedFallback(route: HarborProxyAgentRoute, ports: [Int],
-                                     valid: () -> Bool) async -> Bool {
-        guard valid(), var plan = detachedFallback, plan.epoch == networkEpoch,
-              plan.grant.primaryID == route.primaryID, ports.count == 1, let entry = ports.first,
-              gateways[entry]?.isReady == true, let ip = route.observedExitIP,
-              plan.constraint.matches(evidence: plan.grant.sourceEvidence, observedIP: ip),
-              .now >= plan.nextAttempt, !plan.remaining.isEmpty
-        else { return false }
-        let node = plan.remaining.removeFirst()
-        plan.nextAttempt = .now + .seconds(60)
-        detachedFallback = plan
-        var baseID: UUID?
-        var mainID: UUID?
-        let aliases = route.localHostAddresses.filter {
-            $0.value.contains(where: HarborGatewayConfiguration.isLoopback)
-        }.keys.sorted()
-
-        // Conservative recursion boundary: a detached recovery never probes
-        // a server on one of our reserved ports, even if DNS is ambiguous.
-        func allowedEndpoint(_ node: HarborProxyNode) -> Bool {
-            (1...65535).contains(node.port)
-                && !(18200...19399).contains(node.port)
-                && !detachedProtectedPorts().contains(node.port)
-                && !HarborGatewayConfiguration.isLoopback(node.host)
-        }
-
-        do {
-            guard allowedEndpoint(node) else { throw Failure.invalidRecord }
-            var basePort: Int?
-            if let base = plan.grant.underlayNode {
-                guard allowedEndpoint(base), let port = detachedPort() else { throw Failure.resourceLimit }
-                let id = UUID()
-                baseID = id
-                let data = try HarborGatewayConfiguration.protectXray(
-                    HarborXrayConfig.make(node: base, httpPort: port, ruleMode: false, routeAllViaProxy: true),
-                    ports: detachedProtectedPorts().union([port, port + 1]), aliases: aliases)
-                try await startEngine(id: id, kind: .xray, port: port, data: data, dependencies: [])
-                basePort = port
-                guard valid() else { throw CancellationError() }
-            }
-            guard let port = detachedPort() else { throw Failure.resourceLimit }
-            let id = UUID()
-            mainID = id
-            let protected = detachedProtectedPorts().union([port, port + 1])
-            let openVPN = node.protocolName == "openvpn"
-            let warp = route.warpEndpoint.flatMap { endpoint in
-                plan.grant.warpAccount.map { HarborWARPProfile(account: $0, endpoint: endpoint) }
-            }
-            let data: Data
-            if openVPN {
-                let config = try HarborMihomoConfig.make(node: node, httpPort: port,
-                    underlaySocksPort: basePort.map { $0 + 1 }, warpProfile: warp,
-                    ruleMode: route.ruleMode, forcedProxyDomains: route.forcedDomains,
-                    localHosts: route.localHostAddresses.keys.sorted(),
-                    verificationHost: "www.gstatic.com", localHostAddresses: route.localHostAddresses)
-                data = try HarborGatewayConfiguration.protectMihomo(config, ports: protected, aliases: aliases)
-            } else {
-                guard baseID == nil, warp == nil else { throw Failure.invalidRecord }
-                let config = try HarborXrayConfig.make(node: node, httpPort: port,
-                    ruleMode: route.ruleMode, forcedProxyDomains: route.forcedDomains,
-                    routeVerificationViaProxy: true, verificationHost: "www.gstatic.com",
-                    localHosts: route.localHostAddresses.keys.sorted())
-                data = try HarborGatewayConfiguration.protectXray(config, ports: protected, aliases: aliases)
-            }
-            try await startEngine(id: id, kind: openVPN ? .mihomo : .xray, port: port,
-                data: data, dependencies: Set(baseID.map { [$0] } ?? []))
-            guard valid(), let primary = journal.engines[id] else { throw CancellationError() }
-            let records = [primary] + (baseID.flatMap { journal.engines[$0] }.map { [$0] } ?? [])
-            // Both protocols must work before accepting the reported exit.
-            let http = await probe(port: port, scheme: "http")
-            guard valid(), http else { throw Failure.invalidRecord }
-            let socks = await probe(port: port + 1, scheme: "socks5h")
-            guard valid(), socks, let exit = await HarborDetachedFallbackVerification.observedIP(socksPort: port + 1),
-                  valid() else { throw Failure.invalidRecord }
-            let evidence = await HarborDetachedFallbackVerification.evidence(ip: exit, httpPort: port)
-            guard valid(), detachedFallback?.grant.primaryID == route.primaryID,
-                  plan.constraint.matches(evidence: plan.grant.sourceEvidence, observedIP: ip),
-                  plan.constraint.matches(evidence: evidence, observedIP: exit),
-                  journal.routes[entry]?.primaryID == route.primaryID else { throw Failure.invalidRecord }
-            let candidate = HarborProxyAgentRoute(nodeID: node.id, endpointSignature: node.endpointSignature,
-                primaryID: id, underlayID: baseID, underlayNodeID: plan.grant.underlayNode?.id,
-                warpEndpoint: warp?.endpoint, ruleMode: route.ruleMode, forcedDomains: route.forcedDomains,
-                localHostAddresses: route.localHostAddresses, observedExitIP: exit, engines: records)
-            guard routeAlive(candidate) else { throw Failure.invalidRecord }
-            try await commit(port: entry, route: candidate, closeOld: true, mayCommit: valid)
-            // Do not cascade fallback authorization to a different source.
-            detachedFallback = nil
-            return true
-        } catch {
-            // If persistence became ambiguous, retirement itself refuses to
-            // remove a referenced engine. Keep those records for reconciliation.
-            if let mainID { try? await retireEngine(mainID) }
-            if let baseID { try? await retireEngine(baseID) }
-            return false
         }
     }
 

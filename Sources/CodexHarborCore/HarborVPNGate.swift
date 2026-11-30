@@ -1,7 +1,24 @@
 import Foundation
 
-/// VPN Gate publishes volunteer OpenVPN profiles, not proof of residential
-/// ownership. A profile is only a candidate until an actual exit test passes.
+/// VPN Gate publishes volunteer OpenVPN profiles and server-reported metrics.
+public struct HarborVPNGateMetrics: Codable, Sendable, Hashable {
+    public let score: Int?
+    public let ping: Int?
+    public let speed: Int64?
+    public let sessions: Int?
+    public let uptime: Int64?
+    public let totalUsers: Int64?
+
+    /// Publisher metrics are hints, never measurements from this device.
+    public var rank: Double {
+        let latency = ping.flatMap { $0 > 0 ? 1 / (1 + Double($0) / 100) : nil } ?? 0.5
+        let bandwidth = speed.flatMap { $0 > 0 ? min(1, log10(Double($0)) / 9) : nil } ?? 0.5
+        let rating = score.flatMap { $0 > 0 ? min(1, log10(Double($0)) / 7) : nil } ?? 0.5
+        let age = uptime.flatMap { $0 >= 0 ? min(1, Double($0) / 86_400_000) : nil } ?? 0.5
+        return latency * 0.25 + bandwidth * 0.25 + rating * 0.10 + age * 0.10 + 0.15
+    }
+}
+
 public enum HarborVPNGate {
     public static let feedURL = "https://www.vpngate.net/api/iphone/"
 
@@ -29,7 +46,7 @@ public enum HarborVPNGate {
     }
 
     public static func parse(_ text: String, subscriptionID: String) -> [HarborProxyNode] {
-        var parsed: [(node: HarborProxyNode, score: Int)] = []
+        var parsed: [(node: HarborProxyNode, score: Double)] = []
         var seen = Set<String>()
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,8 +63,8 @@ public enum HarborVPNGate {
             let datacenter = hostname.lowercased().hasPrefix("public-vpn")
             let key = "\(settings.server):\(settings.port):\(settings.proto)"
             guard seen.insert(key).inserted else { continue }
-            let score = Int(row[2]) ?? 0
-            let node = HarborProxyNode(
+            let metrics = HarborVPNGateMetrics(score: Int(row[2]), ping: Int(row[3]), speed: Int64(row[4]), sessions: Int(row[7]), uptime: Int64(row[8]), totalUsers: Int64(row[9]))
+            var node = HarborProxyNode(
                 name: "\(country) · \(hostname.isEmpty ? settings.server : hostname)",
                 protocolName: "openvpn", host: settings.server,
                 port: settings.port, credential: row[14],
@@ -55,30 +72,15 @@ public enum HarborVPNGate {
                 security: datacenter ? "vpngate-datacenter" : "vpngate-unverified",
                 path: country, subscriptionID: subscriptionID
             )
-            parsed.append((node, score))
+            node.vpnGateMetrics = metrics
+            parsed.append((node, metrics.rank))
         }
-        // Keep country diversity. The publisher's score is for ordering, not
-        // evidence that the relay works on this user's current network.
-        parsed.sort {
-            if ($0.node.network == "tcp") != ($1.node.network == "tcp") {
-                return $0.node.network == "tcp"
-            }
-            return $0.score > $1.score
-        }
-        var countryCounts: [String: Int] = [:]
-        var volunteer: [HarborProxyNode] = []
-        var datacenter: [HarborProxyNode] = []
-        for item in parsed {
-            let key = "\(item.node.security):\(item.node.path)"
-            guard countryCounts[key, default: 0] < 12 else { continue }
-            countryCounts[key, default: 0] += 1
-            if item.node.security == "vpngate-datacenter" {
-                if datacenter.count < 30 { datacenter.append(item.node) }
-            } else if volunteer.count < 150 {
-                volunteer.append(item.node)
-            }
-        }
-        return volunteer + datacenter
+        // Preserve every valid, distinct profile. Publisher metrics order
+        // the initial list until the user has local measurements.
+        return parsed.sorted { lhs, rhs in
+            if lhs.score != rhs.score { return lhs.score > rhs.score }
+            return lhs.node.endpointSignature < rhs.node.endpointSignature
+        }.map(\.node)
     }
 
     private static func countryCode(_ raw: String) -> String? {
@@ -130,68 +132,55 @@ public enum HarborVPNGate {
     }
 }
 
-public enum HarborVPNGateProbePolicy {
-    /// Try untested home-line candidates first, then other untested relays.
-    /// A second rescan advances through the pool instead of retesting the
-    /// same failed first page forever.
-    public static func select(nodes: [HarborProxyNode],
-                              evidence: [String: HarborProxyNetworkEvidence],
-                              results: [String: HarborProxyProbeResult],
-                              limit: Int, probeRouteID: String? = nil,
-                              acceptedSuccessfulIDs: Set<String>? = nil) -> [HarborProxyNode] {
-        guard limit > 0 else { return [] }
-        let ranked = nodes.enumerated().sorted { lhs, rhs in
-            let left = classRank(lhs.element, evidence: evidence)
-            let right = classRank(rhs.element, evidence: evidence)
-            return left == right ? lhs.offset < rhs.offset : left < right
-        }.map(\.element)
-        // A change from direct to a working SOCKS underlay is a new test path.
-        // Previously failed nodes must receive another chance, not retain their
-        // old red verdict or inherit their previous failure counter.
-        // The manager knows all currently valid routes and the network epoch.
-        // Rotate attempts across failed routes; do not keep selecting the
-        // first page merely because its last failure used a fallback path.
-        if let acceptedSuccessfulIDs {
-            let pending = ranked.filter { !acceptedSuccessfulIDs.contains($0.id) }
-            let untested = pending.filter { results[$0.id]?.realTested != true }
-            let retry = pending.enumerated().filter { _, node in results[node.id]?.realTested == true }
-                .sorted { lhs, rhs in
-                    let left = results[lhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
-                    let right = results[rhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
-                    return left == right ? lhs.offset < rhs.offset : left < right
-                }.map(\.element)
-            return Array((untested + retry).prefix(limit))
+/// Only an explicit user preference authorizes a chained connection.
+public enum HarborVPNGateConnectionPreference: String, CaseIterable, Codable, Sendable {
+    case direct
+    case currentNode
+
+    public init(from decoder: any Decoder) throws {
+        if let raw = try? decoder.singleValueContainer().decode(String.self),
+           let preference = Self(rawValue: raw) {
+            self = preference
+            return
         }
-        let untested = ranked.filter { node in
-            guard let result = results[node.id], result.realTested else { return true }
-            if result.isUsable(on: "direct") { return false }
-            return probeRouteID != nil && result.probeRouteID != probeRouteID
+        // Previous versions encoded associated-value cases as keyed objects.
+        let legacy = try decoder.container(keyedBy: LegacyKey.self)
+        if legacy.contains(.direct) {
+            self = .direct
+        } else if legacy.contains(.warp) || legacy.contains(.subscription) {
+            self = .currentNode
+        } else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "Unknown VPN Gate connection preference"))
         }
-        let failed = ranked.enumerated().filter { _, node in
-            guard let result = results[node.id] else { return false }
-            return result.realTested && result.milliseconds == nil
-                && (probeRouteID == nil || result.probeRouteID == probeRouteID)
-        }.sorted { lhs, rhs in
-            let left = results[lhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
-            let right = results[rhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
-            return left == right ? lhs.offset < rhs.offset : left < right
-        }.map(\.element)
-        let stale = ranked.filter { node in
-            guard let result = results[node.id] else { return false }
-            return result.milliseconds != nil && result.isStale()
-                && (probeRouteID == nil || result.probeRouteID == probeRouteID)
-        }
-        return Array((untested + failed + stale).prefix(limit))
     }
 
-    private static func classRank(_ node: HarborProxyNode,
-                                  evidence: [String: HarborProxyNetworkEvidence]) -> Int {
-        let kind = evidence[node.host].flatMap { $0.isFresh() ? $0.kind : nil }
-        if node.security == "vpngate-datacenter" || kind == .hosting {
-            return 2
+    private enum LegacyKey: String, CodingKey { case direct, warp, subscription }
+}
+
+public enum HarborVPNGateProbePolicy {
+    public enum CandidateKind: Equatable, Sendable { case volunteer, residential }
+
+    public static let downloadSampleBytes = 128 * 1024
+    public static let minimumBytesPerSecond = 64 * 1024
+    public static let resultLifetime: TimeInterval = 300
+
+    public static func candidateKind(for node: HarborProxyNode, evidence: HarborProxyNetworkEvidence? = nil,
+                                     now: Date = .now) -> CandidateKind? {
+        guard node.protocolName == "openvpn", node.security != "vpngate-datacenter" else { return nil }
+        switch evidence.flatMap({ $0.isFresh(now: now) ? $0.kind : nil }) {
+        case .hosting: return nil
+        case .residential: return .residential
+        default: return .volunteer
         }
-        if kind == .residential { return 0 }
-        return 1
+    }
+
+    /// The list displays the last measurement for one route. Age affects
+    /// live health checks and does not erase this recorded ordering.
+    public static func lastMeasuredLatency(_ result: HarborProxyProbeResult?, on routeID: String?) -> Int? {
+        guard let routeID, let result, result.realTested, result.probeRouteID == routeID,
+              let delay = result.milliseconds, delay > 0 else { return nil }
+        return delay
     }
 }
 
@@ -273,10 +262,110 @@ public struct OpenVPNProfile: Sendable {
     }
 }
 
+
+/// Strict mapping for the bundled Mihomo 1.19.33 OpenVPN adapter.
+/// No external files or executable directives are accepted. The old parser
+/// remains available for reading existing saved records; this converter is
+/// deliberately conservative about activating new native outbounds.
+public enum HarborNativeOpenVPN {
+    public static func outbound(for node: HarborProxyNode, name: String,
+                                allowLegacyDefaults: Bool = false) throws -> [String: Any] {
+        func unsupported() -> HarborProxyError {
+            .invalid("OpenVPN 配置包含未验证或无法无损转换的选项")
+        }
+        guard node.protocolName == "openvpn",
+              let data = Data(base64Encoded: node.credential), data.count <= 64000,
+              let text = String(data: data, encoding: .utf8),
+              let profile = OpenVPNProfile(text),
+              profile.server == node.host, profile.port == node.port,
+              profile.proto == node.network, profile.device == "tun" else { throw unsupported() }
+
+        var seen = Set<String>()
+        var block: String?
+        var blocks = Set<String>()
+        var values: [String: [String]] = [:]
+        let inline: Set<String> = ["ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"]
+        // client/nobind/persist-* are client process directives, not outbound
+        // network/security constraints; the adapter owns those lifecycles.
+        let flags: Set<String> = ["client", "tls-client", "nobind", "persist-key", "persist-tun", "pull"]
+        let scalars: Set<String> = ["dev", "proto", "cipher", "data-ciphers", "data-ciphers-fallback",
+            "auth", "comp-lzo", "key-direction", "ping", "ping-restart", "tran-window", "hand-window",
+            "tun-mtu", "verb", "resolv-retry"]
+        for line in text.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let current = block {
+                if trimmed.lowercased() == "</\(current)>" { block = nil }
+                else if trimmed.hasPrefix("<") { throw unsupported() }
+                continue
+            }
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") { continue }
+            if trimmed.hasPrefix("<"), trimmed.hasSuffix(">"), !trimmed.hasPrefix("</") {
+                let name = String(trimmed.dropFirst().dropLast()).lowercased()
+                guard inline.contains(name), blocks.insert(name).inserted else { throw unsupported() }
+                block = name
+                continue
+            }
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard let key = parts.first?.lowercased(), seen.insert(key).inserted else { throw unsupported() }
+            let args = Array(parts.dropFirst())
+            if flags.contains(key) {
+                guard args.isEmpty else { throw unsupported() }
+            } else if key == "remote" {
+                guard args.count == 2 else { throw unsupported() }
+            } else if scalars.contains(key) {
+                guard args.count == 1 else { throw unsupported() }
+            } else {
+                // Includes remote-cert-tls/verify-x509-name, auth-user-pass,
+                // external certificate paths, scripts, plugins, and routes.
+                // No silent loss of certificate constraints or authentication.
+                throw unsupported()
+            }
+            values[key] = args
+        }
+        guard block == nil, blocks.isSuperset(of: ["ca", "cert", "key"]),
+              blocks.intersection(["tls-auth", "tls-crypt", "tls-crypt-v2"]).count <= 1,
+              allowLegacyDefaults || seen.contains("client") || seen.contains("tls-client"),
+              values["proto"]?.first.map({ ["tcp", "tcp-client", "udp"].contains($0.lowercased()) }) ?? allowLegacyDefaults,
+              values["dev"] == ["tun"] || (allowLegacyDefaults && values["dev"] == nil),
+              values["remote"]?.count == 2,
+              values["resolv-retry"] == nil || values["resolv-retry"] == ["infinite"],
+              values["verb"]?.first.map({ Int($0).map { (0...4).contains($0) } == true }) ?? true,
+              profile.compLZO.isEmpty || ["no", "yes"].contains(profile.compLZO),
+              profile.keyDirection.isEmpty || ["0", "1"].contains(profile.keyDirection),
+              profile.keyDirection.isEmpty || blocks.contains("tls-auth") else { throw unsupported() }
+
+        var result: [String: Any] = [
+            "name": name, "type": "openvpn", "server": profile.server,
+            "port": profile.port, "proto": profile.proto, "dev": "tun",
+            "ca": profile.ca, "cert": profile.cert, "key": profile.key,
+            "handshake-timeout": 30
+        ]
+        for (key, value) in [("tls-auth", profile.tlsAuth), ("tls-crypt", profile.tlsCrypt),
+                             ("tls-crypt-v2", profile.tlsCryptV2), ("key-direction", profile.keyDirection),
+                             ("cipher", profile.cipher), ("auth", profile.auth), ("comp-lzo", profile.compLZO)] {
+            if !value.isEmpty { result[key] = value }
+        }
+        if !profile.dataCiphers.isEmpty { result["data-ciphers"] = profile.dataCiphers }
+        if let fallback = values["data-ciphers-fallback"]?.first { result["data-ciphers-fallback"] = fallback }
+        for (directive, option, bounds) in [
+            ("ping", "ping", 0...3600), ("ping-restart", "ping-restart", 1...86400),
+            ("tran-window", "tran-window", 0...86400), ("hand-window", "handshake-timeout", 1...120),
+            ("tun-mtu", "mtu", 1280...9000)
+        ] {
+            if let raw = values[directive]?.first {
+                guard let value = Int(raw), bounds.contains(value) else { throw unsupported() }
+                result[option] = value
+            }
+        }
+        return result
+    }
+}
+
 public enum HarborMihomoConfig {
     public static func make(node: HarborProxyNode, httpPort: Int,
                             underlaySocksPort: Int? = nil,
                             warpProfile: HarborWARPProfile? = nil,
+                            nativeUnderlay: HarborProxyNode? = nil,
                             ruleMode: Bool? = nil,
                             forcedProxyDomains: [String] = [],
                             localHosts: [String] = [],
@@ -290,31 +379,25 @@ public enum HarborMihomoConfig {
               profile.proto == node.network else {
             throw HarborProxyError.invalid("OpenVPN 节点配置无效")
         }
-        guard underlaySocksPort == nil || warpProfile == nil else {
+        guard [underlaySocksPort != nil, warpProfile != nil, nativeUnderlay != nil].filter({ $0 }).count <= 1,
+              nativeUnderlay.map({ $0.id != node.id && $0.protocolName != "openvpn" }) ?? true else {
             throw HarborProxyError.invalid("节点不能同时使用两条底层通道")
         }
         if let underlaySocksPort, !(1024...65535).contains(underlaySocksPort) {
             throw HarborProxyError.invalid("底座代理端口无效")
         }
-        var outbound: [String: Any] = [
-            "name": "selected", "type": "openvpn", "server": profile.server,
-            "port": profile.port, "proto": profile.proto,
-            "ca": profile.ca, "cert": profile.cert, "key": profile.key,
-            "dev": profile.device,
-            "handshake-timeout": 30
-        ]
-        if underlaySocksPort != nil { outbound["dialer-proxy"] = "underlay" }
+        // Legacy process isolation does not make an unsupported TLS or
+        // authentication constraint safe. Use the same strict mapper here.
+        var outbound = try HarborNativeOpenVPN.outbound(for: node, name: "selected", allowLegacyDefaults: true)
+        if underlaySocksPort != nil || nativeUnderlay != nil { outbound["dialer-proxy"] = "underlay" }
         if warpProfile != nil { outbound["dialer-proxy"] = "warp" }
-        if !profile.tlsAuth.isEmpty { outbound["tls-auth"] = profile.tlsAuth }
-        if !profile.tlsCrypt.isEmpty { outbound["tls-crypt"] = profile.tlsCrypt }
-        if !profile.tlsCryptV2.isEmpty { outbound["tls-crypt-v2"] = profile.tlsCryptV2 }
-        if !profile.keyDirection.isEmpty { outbound["key-direction"] = profile.keyDirection }
-        if !profile.cipher.isEmpty { outbound["cipher"] = profile.cipher }
-        if !profile.dataCiphers.isEmpty { outbound["data-ciphers"] = profile.dataCiphers }
-        if !profile.auth.isEmpty { outbound["auth"] = profile.auth }
-        if !profile.compLZO.isEmpty { outbound["comp-lzo"] = profile.compLZO }
         var proxies: [[String: Any]] = [outbound]
         if let warpProfile { proxies.append(try warpProfile.outbound()) }
+        if let nativeUnderlay {
+            var base = try HarborMihomoCatalog.outbound(for: nativeUnderlay)
+            base["name"] = "underlay"
+            proxies.append(base)
+        }
         if let underlaySocksPort {
             proxies.append([
                 "name": "underlay", "type": "socks5", "server": "127.0.0.1",

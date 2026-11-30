@@ -8,8 +8,9 @@ public enum HarborConnectionPhase: String, Codable, Equatable, Sendable {
 /// Recovery decisions are independent of UI selection and system proxy
 /// ownership. The caller owns all scheduled work and its cancellation fence.
 public struct HarborProxyHealthPolicy: Sendable {
-    public static let healthInterval: TimeInterval = 120
-    public static let livenessInterval: Int = 10
+    public static let healthInterval: TimeInterval = 20
+    public static let livenessInterval: Int = 4
+    public static let standbySeconds = 30
     public static let failureThreshold = 3
     public static let recoveryLimit = 2
     public static let retryDelays = [3, 5, 10]

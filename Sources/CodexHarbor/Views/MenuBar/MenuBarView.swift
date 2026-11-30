@@ -68,14 +68,16 @@ struct MenuBarView: View {
                     Text("当前节点：\(node.displayName)")
                 }
                 if proxy.running {
-                    Button("关闭代理") { Task { await proxy.clearProxy() } }
+                    Button(proxy.mihomoWaitingForNode ? "停止内核" : "断开代理") {
+                        Task { await proxy.clearProxy() }
+                    }
                         .disabled(proxy.busy)
                 } else {
                     Button("开启代理") {
                         guard let node = proxy.selectedNode else { return }
                         Task { await proxy.activate(node.id) }
                     }
-                    .disabled(proxy.selectedNode == nil || !proxy.coreInstalled || proxy.busy || proxy.requiresRecovery)
+                    .disabled(proxy.selectedNode == nil || !proxy.mihomoInstalled || proxy.busy || proxy.requiresRecovery)
                 }
             }
             Divider()
@@ -144,6 +146,7 @@ struct MenuBarView: View {
 
     private var proxyMenuTitle: String {
         if proxy.requiresRecovery { return "网络代理 · 待恢复" }
+        if proxy.mihomoWaitingForNode { return "网络代理 · 待选节点" }
         if proxy.running && proxy.checkingConnectivity { return "网络代理 · 检测中" }
         if proxy.running && !proxy.healthy { return "网络代理 · 异常" }
         return proxy.running ? "网络代理 · 已开启" : "网络代理 · 已关闭"
@@ -158,7 +161,7 @@ struct MenuBarView: View {
     }
 
     private func showMainWindow() {
-        if let window = NSApplication.shared.windows.first(where: { $0.canBecomeKey && $0.title.contains("Codex Harbor") }) {
+        if let window = HarborApplicationDelegate.mainWindow {
             window.makeKeyAndOrderFront(nil)
         } else {
             openWindow(id: "main")

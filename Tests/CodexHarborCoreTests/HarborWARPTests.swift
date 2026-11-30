@@ -1,4 +1,5 @@
 import CryptoKit
+@testable import HarborProxyRuntime
 import Foundation
 import Testing
 @testable import CodexHarborCore
@@ -65,6 +66,133 @@ struct HarborWARPTests {
         var imported = node
         imported.id = UUID().uuidString
         #expect(!HarborIndependentWARP.isBuiltIn(imported))
+    }
+
+    @Test("Manual WireGuard endpoints are bounded, normalized, and preserve identity")
+    func wireGuardEndpointCandidates() throws {
+        let profile = try HarborWARPWireGuardProfile(importing: """
+        [Interface]
+        PrivateKey = \(Data(repeating: 17, count: 32).base64EncodedString())
+        Address = 10.0.0.2/32, fd00::2/128
+        DNS = 1.1.1.1
+        MTU = 1400
+        [Peer]
+        PublicKey = \(Data(repeating: 23, count: 32).base64EncodedString())
+        PresharedKey = \(Data(repeating: 29, count: 32).base64EncodedString())
+        Endpoint = 192.0.2.1:2408
+        AllowedIPs = 0.0.0.0/0, ::/0
+        PersistentKeepalive = 25
+        Reserved = 1, 2, 3
+        """)
+        let candidates = try profile.endpointCandidates("192.0.2.1:2408, [2001:db8::1]:443; EXAMPLE.COM:500\nexample.com:500")
+        #expect(candidates.map(\.endpointText) == ["192.0.2.1:2408", "[2001:db8::1]:443", "example.com:500"])
+        for candidate in candidates {
+            #expect(try candidate.replacingEndpoint(profile.endpointText) == profile)
+            #expect(try HarborWARPWireGuardProfile.decode(node: candidate.node()) == candidate)
+        }
+        for invalid in ["https://example.com:443", "user@example.com:443", "example.com:0",
+                        "example.com:443/path", "example.com:443?query=1", "[2001:db8::1]",
+                        "192.0.2.2:1,192.0.2.3:1,192.0.2.4:1,192.0.2.5:1,192.0.2.6:1"] {
+            #expect(throws: HarborProxyError.self) { try profile.endpointCandidates(invalid) }
+        }
+        var nodes: [HarborProxyNode] = []
+        var mapping: [String: HarborWARPWireGuardProfile] = [:]
+        for (index, candidate) in candidates.enumerated() {
+            var node = try candidate.node()
+            node.id = "harbor-warp-probe-\(index)"
+            nodes.append(node)
+            mapping[node.id] = candidate
+            // These ephemeral nodes may not enter the production catalog.
+            #expect(throws: HarborProxyError.self) { try HarborMihomoCatalog.outbound(for: node) }
+        }
+        let secret = String(repeating: "s", count: 32)
+        let data = try HarborMihomoProbeConfiguration.make(nodes: nodes, controllerPort: 19999,
+            secret: secret, wireGuardCandidates: mapping)
+        let config = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let outbounds = try #require(config["proxies"] as? [[String: Any]])
+        #expect(outbounds.count == candidates.count)
+        #expect(config["port"] == nil && config["socks-port"] == nil)
+        for (index, candidate) in candidates.enumerated() {
+            #expect(outbounds[index]["type"] as? String == "wireguard")
+            #expect(outbounds[index]["server"] as? String == candidate.server)
+            #expect(outbounds[index]["port"] as? Int == candidate.port)
+            #expect(outbounds[index]["private-key"] as? String == profile.privateKey)
+        }
+        var mismatch = mapping
+        mismatch[nodes[0].id] = candidates[1]
+        #expect(throws: HarborProxyError.self) {
+            try HarborMihomoProbeConfiguration.make(nodes: nodes, controllerPort: 19999,
+                secret: secret, wireGuardCandidates: mismatch)
+        }
+        #expect(throws: HarborProxyError.self) {
+            try HarborMihomoProbeConfiguration.make(nodes: nodes, controllerPort: 19999,
+                secret: secret, wireGuardCandidates: [:])
+        }
+    }
+
+    @Test("Standalone MASQUE uses an authenticated isolated Mihomo and releases it on native selection")
+    @MainActor
+    func residentMASQUE() async throws {
+        let fm = FileManager.default
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let executable = repo.appendingPathComponent("Resources/Mihomo/arm64/mihomo")
+        try #require(fm.isExecutableFile(atPath: executable.path))
+        let root = fm.temporaryDirectory.appendingPathComponent("harbor-masque-\(UUID())")
+        try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let port = try #require(stride(from: 37000, through: 37990, by: 4).shuffled().first {
+            !HarborLoopbackTCP.isListening($0) && !HarborLoopbackTCP.isListening($0 + 1) &&
+                !HarborLoopbackTCP.isListening($0 + 2)
+        })
+        let fixture = HarborIndependentWARP.node
+        // Synthetic keys, no enrollment or traffic to the remote endpoint.
+        let credentials = account()
+        let route = HarborVPNGateResidentRoute.masque(account: credentials,
+            endpoint: HarborWARPEndpoint(host: "162.159.198.2"))
+        let native = HarborProxyNode(id: "ordinary", name: "ordinary", protocolName: "vless",
+            host: "127.0.0.1", port: 9, credential: UUID().uuidString)
+        let plan = try HarborVPNGateAuxiliaryConfiguration.make(node: fixture, route: route,
+            port: 19601, protectedPorts: [port, port + 1, port + 2])
+        let cfg = try #require(JSONSerialization.jsonObject(with: plan.configuration) as? [String: Any])
+        let proxies = try #require(cfg["proxies"] as? [[String: Any]])
+        #expect(proxies.count == 1 && proxies.first?["type"] as? String == "masque")
+        #expect(proxies.first?["private-key"] as? String == credentials.privateKey)
+        #expect(cfg["port"] == nil && cfg["external-controller"] == nil)
+        #expect(cfg["socks-port"] as? Int == plan.port)
+        #expect((cfg["rules"] as? [String])?.last == "MATCH,selected")
+        #expect(throws: HarborProxyError.self) {
+            try HarborVPNGateAuxiliaryConfiguration.make(node: fixture, route: .direct,
+                port: 19601, protectedPorts: [])
+        }
+        let core = HarborMihomoResidentCore(executable: executable, root: root)
+        func auxiliaryPort() throws -> Int {
+            let doc = try #require(JSONSerialization.jsonObject(with: Data(contentsOf:
+                root.appendingPathComponent("mihomo-resident.json"))) as? [String: Any])
+            let aux = try #require(doc["auxiliary"] as? [String: Any])
+            return try #require(aux["port"] as? Int)
+        }
+        do {
+            try await core.start(nodes: [native, fixture], selectedID: fixture.id, httpPort: port,
+                controllerPort: port + 2, ruleMode: false, forcedDomains: [], relayRoute: route)
+            let pid = try #require(core.snapshot?.pid)
+            let first = try auxiliaryPort()
+            #expect(core.snapshot?.auxiliaryRouteID == route.routeID)
+            #expect(HarborLoopbackTCP.isListening(first))
+            #expect(try await core.select(id: native.id) == .selected(HarborMihomoCatalog.internalName(for: native)))
+            await core.maintainAuxiliary()
+            #expect(!HarborLoopbackTCP.isListening(first))
+            #expect(core.snapshot?.pid == pid)
+            #expect(try await core.selectCompatibility(node: fixture, relayRoute: route) == .selected(HarborMihomoCatalog.internalName(for: fixture)))
+            let second = try auxiliaryPort()
+            #expect(HarborLoopbackTCP.isListening(second) && core.snapshot?.pid == pid)
+            try await core.stop()
+            #expect(!HarborLoopbackTCP.isListening(second) && !HarborLoopbackTCP.isListening(port))
+            try fm.removeItem(at: root)
+        } catch {
+            try? await core.stop()
+            if !core.hasState { try? fm.removeItem(at: root) }
+            throw error
+        }
     }
 
     @Test("WARP-only config has a local listener and fails identity mismatch")

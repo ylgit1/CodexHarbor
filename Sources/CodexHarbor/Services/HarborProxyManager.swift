@@ -5,7 +5,23 @@ import Foundation
 import Network
 import Darwin
 import Security
+import ServiceManagement
 import SystemConfiguration
+
+private struct VPNGateFeedReceipt: Codable, Equatable, Sendable {
+    static let currentParserVersion = 2
+
+    let url: URL
+    let digest: Data
+    let pathID: String
+    let checkedAt: Date
+    let parserVersion: Int?
+}
+
+private struct SavedNativeSelection: Codable, Equatable, Sendable {
+    let nodeID: String
+    let endpointSignature: String
+}
 
 private struct HarborProxyState: Codable, Equatable, Sendable {
     var nodes: [HarborProxyNode] = []
@@ -13,19 +29,36 @@ private struct HarborProxyState: Codable, Equatable, Sendable {
     var selectedID: String?
     // Optional so existing encrypted configurations continue to decode.
     var vpnGateUnderlayNodeID: String?
+    var vpnGateConnectionPreference: HarborVPNGateConnectionPreference?
+    var vpnGateFetchThroughCurrentProxy: Bool?
+    var ordinaryProbeURL: String?
+    var vpnGateFeeds: [String: VPNGateFeedReceipt]?
     // Optional fields preserve existing encrypted state on upgrade.
     var warpAccount: HarborWARPAccount?
     var warpEndpoint: HarborWARPEndpoint?
     var warpProbeEndpoints: [String: HarborWARPEndpoint]?
+    var wireGuardEndpointCandidates: [String]?
     var routingRules = true
+    var routingMode: HarborProxyRoutingMode?
     // Optional so existing Keychain JSON decodes without losing saved subscriptions.
     var forcedProxyDomains: [String]?
+    var directProxyDomains: [String]?
     // Optional to preserve existing Keychain configurations on upgrade.
     var httpListenPort: Int?
     var autoManageSystemProxy: Bool?
     var resumeConnectionOnLaunch: Bool?
-    var fallbackPolicy: HarborProxyFallbackPolicy?
+    var resumeNativeSelectionOnLaunch: Bool?
+    var lastNativeSelection: SavedNativeSelection?
+    var connectionIntentActive: Bool?
+    var keepProxyOnGUIQuit: Bool?
+    var switchMode: HarborProxySwitchMode?
+    var automaticScope: HarborProxyAutomaticScope?
     var subscriptionUpdatedAt: [String: Date]?
+    var subscriptionAutoRefresh: Bool?
+    var scheduledLatencyEnabled: Bool?
+    var latencyAfterSubscriptionRefresh: Bool?
+    var lastScheduledLatencyAt: Date?
+    var probeLimits: HarborProxyProbeLimits?
     var probeNetworkFingerprint: String?
     var probeNetworkChangedAt: Date?
     var retainedRuntimeNodeIDs: Set<String>?
@@ -39,6 +72,8 @@ private struct HarborProxyState: Codable, Equatable, Sendable {
     // Optional so older encrypted state remains decodable after latency
     // results become durable.
     var probeResults: [String: HarborProxyProbeResult]?
+    var lastVPNGateUnderlayProbeRouteID: String?
+    var downloadResults: [String: HarborProxyDownloadObservation]?
     // A probe made with the former HTTPS/curl method cannot be compared with
     // v2rayN-style SOCKS real-ping results.
     var realPingMethodVersion: Int?
@@ -181,16 +216,90 @@ final class HarborProxyManager: ObservableObject {
     /// Runtime identity is separate from the desired/saved profile; the UI
     /// must never call a merely selected node "connected".
     @Published private(set) var activeNodeID: String?
+    @Published private(set) var automaticMemberID: String?
+    @Published private(set) var automaticCandidateCount: Int?
+    @Published private(set) var automaticScope: HarborProxyAutomaticScope = .all
+    @Published private(set) var lastSwitchFailure: String?
+    var automaticSelected: Bool { activeNodeID == HarborMihomoCatalog.automaticSelectionID }
+    var automaticMember: HarborProxyNode? { nodes.first { $0.id == automaticMemberID } }
+
+    var canSelectAutomatic: Bool {
+        configurationLoaded && mihomoInstalled && (!running || hasMihomoRuntime) &&
+            !requiresRecovery && nodes.contains {
+                HarborMihomoCatalog.permitsAutomaticProbes(protocolName: $0.protocolName)
+            }
+    }
+    var automaticScopeTitle: String { automaticScopeTitle(for: automaticScope) }
+    var canInspectRouting: Bool { mihomoState?.ready == true && !shuttingDownConnection }
+    var connectedEngineName: String? {
+        guard running else { return nil }
+        if mihomoState?.ready == true { return "Mihomo" }
+        if let gatewayBackend { return gatewayBackend.primary.kind == .mihomo ? "Mihomo" : "Xray（待迁移）" }
+        return adoptedPID != nil ? "Xray（待迁移）" : nil
+    }
+
+    func automaticScopeTitle(for scope: HarborProxyAutomaticScope) -> String {
+        switch scope {
+        case .all: "全部普通节点"
+        case .favorites: "我的收藏"
+        case .subscription(let id):
+            subscriptions.first { $0.id == id }?.name ?? "已移除的订阅"
+        }
+    }
+
+    func automaticScopeHasCandidates(_ scope: HarborProxyAutomaticScope) -> Bool {
+        let favorites = scope == .favorites ? favoriteNodeIDs : []
+        return nodes.contains {
+            scope.includes($0, favorites: favorites) &&
+                HarborMihomoCatalog.permitsAutomaticProbes(protocolName: $0.protocolName)
+        }
+    }
+
+    func favoriteNodesDidChange() {
+        if automaticScope == .favorites { markMihomoCatalogPending() }
+    }
+
+    func inspectRouting() async throws -> [HarborProxyRouteObservation] {
+        guard canInspectRouting else { throw HarborProxyError.invalid("请先连接一个节点") }
+        let routes = try await HarborProxyAgentClient.shared.inspectMihomoRoutes()
+        try Task.checkCancellation()
+        let profiles = nodes
+        let activeSignatures = mihomoCatalogSignatures
+        return await Task.detached(priority: .utility) {
+            var needed = Set(routes.flatMap(\.chains).filter { $0.hasPrefix("harbor-") })
+            var labels: [String: String] = [
+                "DIRECT": "直连", "REJECT": "拒绝",
+                HarborMihomoCatalog.selector: "代理", HarborMihomoCatalog.automaticGroup: "自动选点"
+            ]
+            let hasAutomaticNames = needed.contains { $0.hasPrefix(HarborMihomoCatalog.automaticPrefix) }
+            for node in profiles where !needed.isEmpty {
+                let name = HarborMihomoCatalog.internalName(for: node)
+                if needed.remove(name) != nil { labels[name] = node.displayName }
+                if hasAutomaticNames {
+                    let alias = HarborMihomoCatalog.automaticName(forID: node.id,
+                        signature: activeSignatures[node.id] ?? node.endpointSignature)
+                    if needed.remove(alias) != nil { labels[alias] = node.displayName }
+                }
+            }
+            for name in needed { labels[name] = "已移除或未识别的节点" }
+            return routes.map { route in
+                var item = route
+                item.chains = route.chains.reversed().map { labels[$0] ?? $0 }
+                return item
+            }
+        }.value
+    }
     @Published private(set) var connectionPhase: HarborConnectionPhase = .stopped
     @Published private(set) var running = false
     @Published private(set) var healthy = false
     @Published private(set) var checkingConnectivity = false
+    @Published private(set) var residentConnectivitySummary: String?
     @Published private(set) var warpExitIP: String?
-    @Published private(set) var websiteChecking = false
-    @Published private(set) var websiteSummary = ""
-    private var websiteCancellation: HarborLatencyCancellation?
     @Published private(set) var busy = false
     @Published private(set) var systemManaged = false
+    @Published private(set) var autoManageSystemProxy = false
+    @Published private(set) var systemProxyChangeError: String?
+    @Published private(set) var systemProxyChanging = false
     @Published private(set) var status = "已关闭"
     @Published private(set) var detail = ""
     @Published private(set) var localPort: Int?
@@ -200,10 +309,10 @@ final class HarborProxyManager: ObservableObject {
     private var activationInProgress = false
     private var connectionTransition = false
     private var shuttingDownConnection = false
+    private var quittingApplication = false
     /// Cancels only the isolated preconnection check; it never stops the
     /// currently active proxy or changes macOS network settings.
     private var activationPreflightCancellation: HarborLatencyCancellation?
-    private var autoManageSystemProxy = true
     @Published private(set) var probeResults: [String: HarborProxyProbeResult] = [:]
     @Published private(set) var nodeServerLocations: [String: HarborProxyIPLocation] = [:]
     @Published private(set) var nodeNetworkEvidence: [String: HarborProxyNetworkEvidence] = [:]
@@ -222,6 +331,17 @@ final class HarborProxyManager: ObservableObject {
     @Published private(set) var exitGeoFailureReasons: [String: String] = [:]
     @Published private(set) var exitGeoCompleted = 0
     @Published private(set) var exitGeoTotal = 0
+    struct WARPEndpointResult: Identifiable {
+        let endpoint: String
+        let milliseconds: Int?
+        let failure: String?
+        var id: String { endpoint }
+    }
+    @Published private(set) var warpEndpointResults: [WARPEndpointResult] = []
+    @Published private(set) var downloadResults: [String: HarborProxyDownloadObservation] = [:]
+    private var warpEndpointResultSignature: String?
+    private var warpEndpointCheckedAt: Date?
+    private var warpEndpointTesting = false
     @Published private(set) var latencyTesting = false
     @Published private(set) var latencyStopping = false
     @Published private(set) var latencySummary = ""
@@ -231,25 +351,48 @@ final class HarborProxyManager: ObservableObject {
     @Published private(set) var latencyTestingIDs: Set<String> = []
     @Published private(set) var latencyCompleted = 0
     @Published private(set) var latencyTotal = 0
+    @Published private(set) var probeLimits = HarborProxyProbeLimits()
     private var latencyCancellation: HarborLatencyCancellation?
     @Published private(set) var subscriptionUpdatedAt: [String: Date] = [:]
-    @Published var routingRules = true {
-        didSet {
-            guard configurationLoaded else { return }
-            store.routingRules = routingRules
-            persist()
-        }
+    @Published private(set) var refreshingSubscriptionID: String?
+    @Published private(set) var residentCatalogPending = false
+    private var catalogChange: UInt64 = 0
+    private var catalogRetryAfter = ContinuousClock.now
+    @Published private(set) var subscriptionAutoRefresh = true
+    @Published private(set) var scheduledLatencyEnabled = false
+    @Published private(set) var latencyAfterSubscriptionRefresh = false
+    private enum AutomaticLatencyTrigger { case schedule, subscription }
+    private var automaticLatencyTrigger: AutomaticLatencyTrigger?
+    private var automaticLatencyRunning = false
+    private var automaticLatencyTimer: Task<Void, Never>?
+    private var pendingSubscriptionProbeIDs: Set<String> = []
+    private let latencySchedulingStartedAt = Date.now
+    private static let scheduledLatencyInterval: TimeInterval = 6 * 60 * 60
+    private var subscriptionRefreshTimer: Task<Void, Never>?
+    private var subscriptionRetryAfter: [String: Date] = [:]
+    private let subscriptionSchedulingStartedAt = Date.now
+    var canRefreshSubscription: Bool {
+        configurationLoaded && refreshingSubscriptionID == nil && !busy && !connectionTransition && !shuttingDownConnection
     }
+    @Published private(set) var routingMode: HarborProxyRoutingMode = .rules
     @Published private(set) var forcedProxyDomains = HarborProxyDomainRules.defaults
+    @Published private(set) var directProxyDomains: [String] = []
+    @Published private(set) var systemRoutingWarning: String?
+    private var systemBypassSyncFailed = false
     @Published private(set) var requiresRecovery = false
     @Published private(set) var systemProxyDescription = "未启用"
     @Published private(set) var configurationLoaded = false
     @Published private(set) var configurationLoadError: String?
     @Published private(set) var configurationSaveError: String?
-    @Published private(set) var resumeConnectionOnLaunch = false
-    @Published private(set) var fallbackPolicy = HarborProxyFallbackPolicy()
-    private var attemptedFallbackIDs: Set<String> = []
-    private var lastFallbackAttempt: ContinuousClock.Instant?
+    @Published private(set) var loginServiceDescription = "尚未检查后台授权"
+    @Published private(set) var loginServiceEnabled = false
+    @Published private(set) var loginServiceChanging = false
+    @Published private(set) var guiLoginEnabled = false
+    @Published private(set) var switchMode: HarborProxySwitchMode = .immediate
+    @Published private(set) var vpnGateConnectionPreference: HarborVPNGateConnectionPreference = .direct
+    @Published private(set) var ordinaryProbeTarget = HarborProxyRealPingTarget.validatedHTTPS(
+        HarborNodeLatencyTester.realPingURL.absoluteString) ?? HarborProxyRealPingTarget.defaultURL
+    @Published private(set) var resumeNativeSelectionOnLaunch = false
     @Published private(set) var probeNetworkChangedAt = Date.distantPast
     private var store = HarborProxyState()
     private let persistence: HarborProxyStateFile<HarborProxyState>
@@ -284,9 +427,18 @@ final class HarborProxyManager: ObservableObject {
     private var activeWARPProfile: HarborWARPProfile?
     private var activePolicy: RoutingPolicy?
     private let runtimeSupervisor = HarborRuntimeEngineSupervisor()
+    private lazy var priorMihomoStage = HarborPriorMihomoStage(root: root)
     private var localGateway: HarborAgentGateway?
+    private var mihomoState: HarborMihomoResidentSnapshot?
+    var mihomoWaitingForNode: Bool { mihomoState?.ready == true && mihomoState?.selectedID == nil }
+    private var mihomoObservedExitIP: String?
+    private var mihomoCatalogSignatures: [String: String] = [:]
+    private var mihomoCatalogRevision: Data?
+    private var hasMihomoRuntime: Bool {
+        mihomoState != nil || FileManager.default.fileExists(atPath: HarborProxyAgentConstants.mihomoJournalURL.path)
+    }
     private var gatewayBackend: GatewayBackend?
-    private var drainingBackend: GatewayBackend?
+    private var drainingBackends: [GatewayBackend] = []
     private var migrationGateway: HarborAgentGateway?
     private var gatewayHealthPolicy = HarborProxyHealthPolicy()
     private var gatewayRecoveryTask: Task<Void, Never>?
@@ -295,11 +447,11 @@ final class HarborProxyManager: ObservableObject {
     private var networkOnline = true
     private var warpRegistrationTask: Task<HarborWARPAccount, Error>?
     private var warpRegistrationID: UUID?
-    private let warpDiscoveryPool = HarborWARPDiscoveryPool()
-    private var formalWARPDiscovery = HarborWARPFormalDiscoveryPolicy()
     private var vpnGateDownloadCancellation: HarborLatencyCancellation?
     private var bootstrapped = false
     private var bootstrapping = false
+    private var bootstrapRetryTask: Task<Void, Never>?
+    private var bootstrapRetryCount = 0
     /// Bounded, non-sensitive startup tracing for diagnosing fixed-port recovery.
     private func startupTrace(_ stage: String) {
         let note = [
@@ -345,13 +497,25 @@ final class HarborProxyManager: ObservableObject {
     private var wakeObserver: NSObjectProtocol?
     private var systemProxyMonitor: HarborSystemProxyChangeMonitor?
 
-    private struct RoutingPolicy: Sendable {
+    private struct RoutingPolicy: Equatable, Sendable {
         let ruleMode: Bool
         let forcedDomains: [String]
         let localHostAddresses: [String: [String]]
-        var localHosts: [String] { localHostAddresses.keys.sorted() }
+        var directDomains: [String] = []
+        var directMode = false
+        var automaticEnabled = false
 
-        static func read(ruleMode: Bool, forcedDomains: [String]) async -> Self {
+        var resident: HarborMihomoResidentPolicy {
+            .init(ruleMode: ruleMode, forcedDomains: forcedDomains, localHostAddresses: localHostAddresses,
+                  directDomains: directDomains, directMode: directMode, automaticEnabled: automaticEnabled)
+        }
+        var legacyHostAddresses: [String: [String]] {
+            localHostAddresses.mapValues { $0.filter(HarborIPAddress.isLocal) }.filter { !$0.value.isEmpty }
+        }
+        var localHosts: [String] { legacyHostAddresses.keys.sorted() }
+
+        static func read(mode: HarborProxyRoutingMode, forcedDomains: [String], directDomains: [String],
+                         automaticEnabled: Bool) async -> Self {
             await Task.detached(priority: .utility) {
                 let file = URL(fileURLWithPath: "/etc/hosts")
                 let bytes = (try? FileHandle(forReadingFrom: file)).flatMap { handle -> Data? in
@@ -360,31 +524,32 @@ final class HarborProxyManager: ObservableObject {
                 }
                 let addresses = bytes.map {
                     HarborProxyDomainRules.localHostAddresses(
-                        in: String(decoding: $0, as: UTF8.self), forced: forcedDomains)
+                        in: String(decoding: $0, as: UTF8.self), forced: forcedDomains, includePublicAddresses: true)
                 } ?? [:]
-                return Self(ruleMode: ruleMode, forcedDomains: forcedDomains, localHostAddresses: addresses)
+                return Self(ruleMode: mode == .rules, forcedDomains: forcedDomains,
+                            localHostAddresses: addresses, directDomains: directDomains, directMode: mode == .direct, automaticEnabled: automaticEnabled)
             }.value
         }
 
-        func configuration(for node: HarborProxyNode, port: Int, underlayPort: Int? = nil,
-                           warp: HarborWARPProfile? = nil) throws -> Data {
-            let testHost = HarborNodeLatencyTester.verificationURL(openVPN: node.protocolName == "openvpn").host
-            if node.protocolName == "openvpn" {
-                return try HarborMihomoConfig.make(
-                    node: node, httpPort: port, underlaySocksPort: underlayPort.map { $0 + 1 },
-                    warpProfile: warp, ruleMode: ruleMode, forcedProxyDomains: forcedDomains,
-                    localHosts: localHosts, verificationHost: testHost, localHostAddresses: localHostAddresses)
-            }
-            return try HarborXrayConfig.make(
-                node: node, httpPort: port, ruleMode: ruleMode, forcedProxyDomains: forcedDomains,
-                routeVerificationViaProxy: true, verificationHost: testHost, localHosts: localHosts)
-        }
     }
 
-    private enum VPNGateRoute: Sendable {
-        case direct
-        case underlay(String)
-        case warp(HarborWARPProfile)
+    private func desiredRoutingPolicy(enableAutomatic: Bool = false) async -> RoutingPolicy {
+        await RoutingPolicy.read(mode: routingMode, forcedDomains: forcedProxyDomains,
+            directDomains: directProxyDomains,
+            automaticEnabled: enableAutomatic || mihomoState?.routingPolicy?.automaticEnabled == true)
+    }
+
+    private struct VPNGatePath: Sendable {
+        let base: HarborProxyNode?
+        var residentRoute: HarborVPNGateResidentRoute {
+            base.map(HarborVPNGateResidentRoute.native) ?? .direct
+        }
+        var probeUnderlay: HarborMihomoProbeConfiguration.Underlay { base.map(HarborMihomoProbeConfiguration.Underlay.native) ?? .direct }
+        var id: String { residentRoute.routeID }
+        func issue(for relay: HarborProxyNode) -> HarborProxyProbeIssue? {
+            guard let base, relay.network.lowercased() == "udp" else { return nil }
+            return HarborMihomoCatalog.supportsUDP(through: base) ? nil : .udpUnsupported
+        }
     }
     private struct GatewayBackend {
         let nodeID: String
@@ -396,6 +561,7 @@ final class HarborProxyManager: ObservableObject {
         let warp: HarborWARPProfile?
         let warpExitIP: String?
         let policy: RoutingPolicy
+        var nativeUnderlaySignature: String? = nil
 
         func agentRoute() throws -> HarborProxyAgentRoute {
             let engines = [primary] + (underlay.map { [$0] } ?? [])
@@ -405,7 +571,8 @@ final class HarborProxyManager: ObservableObject {
             return .init(nodeID: nodeID, endpointSignature: endpointSignature, primaryID: primary.id,
                 underlayID: underlay?.id, underlayNodeID: underlayID, warpEndpoint: warp?.endpoint,
                 ruleMode: policy.ruleMode, forcedDomains: policy.forcedDomains,
-                localHostAddresses: policy.localHostAddresses, observedExitIP: observedExitIP, engines: records)
+                localHostAddresses: policy.legacyHostAddresses, observedExitIP: observedExitIP, engines: records,
+                nativeUnderlaySignature: nativeUnderlaySignature)
         }
 
         var engineIDs: Set<UUID> {
@@ -426,61 +593,114 @@ final class HarborProxyManager: ObservableObject {
     var activeNode: HarborProxyNode? { nodes.first { $0.id == activeNodeID } }
     var currentVerifiedExitIP: String? {
         guard running, healthy, let activeNode else { return nil }
+        if mihomoState != nil { return mihomoObservedExitIP }
         if HarborIndependentWARP.isBuiltIn(activeNode) { return warpExitIP }
         if let gatewayBackend { return gatewayBackend.observedExitIP }
         return observedExit(for: activeNode)?.ip
     }
-    private var workingVPNGateUnderlay: (nodeID: String, socksPort: Int, routeID: String)? {
-        guard running, healthy, let activeNode,
-              !HarborIndependentWARP.isBuiltIn(activeNode) else { return nil }
-        let isOpenVPN = activeNode.protocolName == "openvpn"
-        guard let port = isOpenVPN ? underlayPort : (gatewayBackend?.primary.port ?? localPort),
-              let nodeID = isOpenVPN ? vpnGateUnderlayNodeID : activeNodeID else { return nil }
-        return (nodeID, port + 1, "underlay:" + nodeID)
+    private var activeVPNGateBase: HarborProxyNode?
+
+    func setVPNGateConnectionPreference(_ preference: HarborVPNGateConnectionPreference) {
+        guard canRefreshSubscription, !latencyTesting, !exitGeoUpdating, !activationInProgress,
+              !connectionTransition, !shuttingDownConnection else { return }
+        guard vpnGateConnectionPreference != preference else { return }
+        vpnGateConnectionPreference = preference
+        persist()
+        detail = preference == .currentNode && vpnGateCurrentNodeName == nil
+            ? "请先连接一个普通代理节点，再使用这条 VPN Gate 路线" : "VPN Gate 路线已更新"
     }
 
-    /// A relay's validity is scoped to its network path. Changing from
-    /// direct access to VLESS (or switching VLESS nodes) requires new evidence.
-    private var vpnGateProbeRouteID: String {
-        workingVPNGateUnderlay?.routeID ?? currentVPNGateRouteID ?? "direct"
+    var vpnGateCurrentNodeName: String? { currentVPNGateBase?.displayName }
+
+    private var currentVPNGateBase: HarborProxyNode? {
+        guard let state = mihomoState, state.ready, let id = state.selectedID else { return nil }
+        if activeNode?.protocolName == "openvpn", let base = activeVPNGateBase,
+           base.protocolName != "wireguard", state.auxiliaryRouteID == VPNGatePath(base: base).id {
+            return base
+        }
+        let automatic = id == HarborMihomoCatalog.automaticSelectionID
+        guard let node = automatic ? automaticMember : activeNode,
+              node.protocolName != "openvpn",
+              node.protocolName != "wireguard",
+              (try? HarborMihomoCatalog.outbound(for: node)) != nil else { return nil }
+        let signature = automatic ? mihomoCatalogSignatures[node.id] : state.selectedEndpointSignature
+        return signature == node.endpointSignature ? node : nil
+    }
+
+    private var preferredVPNGatePath: VPNGatePath? {
+        switch vpnGateConnectionPreference {
+        case .direct: VPNGatePath(base: nil)
+        case .currentNode: currentVPNGateBase.map { VPNGatePath(base: $0) }
+        }
+    }
+
+    private var vpnGatePathUnavailable: String {
+        if activePathUsesWARP {
+            return "当前 WARP 连接不支持作为隔离测试的底层。请选择普通节点或直连"
+        }
+        return "请先连接一个普通代理节点，或将 VPN Gate 路线改为「直连」"
     }
 
     private var currentVPNGateRouteID: String? {
         guard activeNode?.protocolName == "openvpn" else { return nil }
+        if let state = mihomoState { return state.auxiliaryRouteID }
+        if let backend = gatewayBackend, let signature = backend.nativeUnderlaySignature,
+           let id = backend.underlayID {
+            return id == HarborIndependentWARP.nodeID ? "wireguard:" + signature : "underlay:" + id + ":" + signature
+        }
         if underlayPort != nil, let vpnGateUnderlayNodeID { return "underlay:" + vpnGateUnderlayNodeID }
         return activeWARPProfile?.routeID ?? "direct"
+    }
+
+    private var activePathUsesWARP: Bool {
+        guard running else { return false }
+        let route = currentVPNGateRouteID ?? ""
+        return activeNodeID == HarborIndependentWARP.nodeID || route.hasPrefix("wireguard:") || route.hasPrefix("warp:")
     }
 
     struct MeasurementScope: Sendable {
         let activeID: String?
         let activeRouteID: String?
         let changedAt: Date
-        let workingUnderlay: String?
-        let warpAccountID: String?
-        let warpEndpoint: HarborWARPEndpoint?
-        let warpEndpoints: [String: HarborWARPEndpoint]
+        let preferredVPNGateRouteID: String
+        let vpnGateDisplayRouteID: String?
+        let ordinaryTarget: String
 
         func accepts(_ result: HarborProxyProbeResult, for node: HarborProxyNode) -> Bool {
             guard let date = result.effectiveRealCheckedAt, date >= changedAt else { return false }
-            guard node.protocolName == "openvpn" else { return true }
-            if result.probeRouteID == "direct" { return true }
-            if let workingUnderlay, result.probeRouteID == workingUnderlay { return true }
-            guard let warpAccountID, let endpoint = warpEndpoints[node.id] ?? warpEndpoint else { return false }
-            return result.probeRouteID == "warp:\(warpAccountID):\(endpoint.id)"
+            guard node.protocolName == "openvpn" else { return result.measurementTarget == ordinaryTarget }
+            return result.probeRouteID == preferredVPNGateRouteID
+        }
+
+        func accepts(_ result: HarborProxyDownloadObservation, for node: HarborProxyNode) -> Bool {
+            result.endpointSignature == node.endpointSignature && result.checkedAt >= changedAt &&
+                (node.protocolName != "openvpn" || result.pathID == preferredVPNGateRouteID)
         }
 
         func verifiedExit(_ exit: HarborProxyExitLocation?, for node: HarborProxyNode,
                           resolvedIP: String?) -> HarborProxyIPLocation? {
             guard let exit, exit.observedAt >= changedAt,
                   node.id != activeID || exit.probeRouteID == activeRouteID else { return nil }
+            if node.protocolName == "openvpn", node.id != activeID,
+               exit.probeRouteID != preferredVPNGateRouteID { return nil }
             return exit.verifiedLocation(for: node, resolvedServerIP: resolvedIP)
         }
     }
 
     var measurementScope: MeasurementScope {
-        MeasurementScope(activeID: activeNodeID, activeRouteID: currentVPNGateRouteID, changedAt: probeNetworkChangedAt,
-                         workingUnderlay: workingVPNGateUnderlay?.routeID, warpAccountID: store.warpAccount?.id,
-                         warpEndpoint: store.warpEndpoint, warpEndpoints: store.warpProbeEndpoints ?? [:])
+        let routeID = preferredVPNGatePath?.id
+        return MeasurementScope(activeID: activeNodeID, activeRouteID: currentVPNGateRouteID,
+            changedAt: probeNetworkChangedAt, preferredVPNGateRouteID: routeID ?? "underlay:unavailable",
+            vpnGateDisplayRouteID: routeID ?? store.lastVPNGateUnderlayProbeRouteID,
+            ordinaryTarget: ordinaryProbeTarget.absoluteString)
+    }
+
+    func setOrdinaryProbeTarget(_ value: String) throws {
+        guard configurationLoaded, !latencyTesting else { throw HarborProxyError.invalid("请先结束当前测速") }
+        guard let target = HarborProxyRealPingTarget.validatedHTTPS(value.trimmingCharacters(in: .whitespacesAndNewlines))
+        else { throw HarborProxyError.invalid("请输入有效的 HTTPS 测速地址") }
+        ordinaryProbeTarget = target
+        persist()
     }
 
     func isUsable(_ result: HarborProxyProbeResult, for node: HarborProxyNode) -> Bool {
@@ -491,16 +711,222 @@ final class HarborProxyManager: ObservableObject {
         result.isConfirmedUnavailable && measurementScope.accepts(result, for: node)
     }
 
-    private func warpProfile(for node: HarborProxyNode) -> HarborWARPProfile? {
-        guard node.protocolName == "openvpn",
-              probeResults[node.id]?.probeRouteID != "direct",
-              probeResults[node.id]?.probeRouteID?.hasPrefix("underlay:") != true,
-              let account = store.warpAccount,
-              let endpoint = store.warpProbeEndpoints?[node.id] ?? store.warpEndpoint else { return nil }
-        return HarborWARPProfile(account: account, endpoint: endpoint)
+    var hasImportedWARPProfile: Bool {
+        nodes.contains(where: HarborWARPWireGuardProfile.isImportedNode)
     }
 
-    /// Enrollment is shared by screening and formal connection discovery.
+    private var canEditInactiveProxyProfiles: Bool {
+        mihomoWaitingForNode || (!running && !hasMihomoRuntime)
+    }
+
+    /// Only an explicit file import replaces the selected WARP identity.
+    /// Existing MASQUE credentials remain in the encrypted settings.
+    func importWARPWireGuardProfile() {
+        guard configurationLoaded, canEditInactiveProxyProfiles, !busy, !latencyTesting,
+              !activationInProgress, !connectionTransition, !shuttingDownConnection else {
+            detail = "请先安全断开代理，再导入 WARP WireGuard 配置"
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "导入 WARP WireGuard Profile"
+        panel.prompt = "导入"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        do {
+            let handle = try FileHandle(forReadingFrom: file)
+            defer { try? handle.close() }
+            guard let data = try handle.read(upToCount: 16385), data.count <= 16384,
+                  let text = String(data: data, encoding: .utf8) else {
+                throw HarborProxyError.invalid("WireGuard Profile 文件无效或超过大小限制")
+            }
+            let profile = try HarborWARPWireGuardProfile(importing: text)
+            let imported = try profile.node()
+            guard canEditInactiveProxyProfiles, !activationInProgress, !connectionTransition else {
+                throw HarborProxyError.invalid("代理状态已变化，请断开后重新导入")
+            }
+            nodes.removeAll { $0.id == HarborIndependentWARP.nodeID }
+            nodes.append(imported)
+            markMihomoCatalogPending()
+            store.wireGuardEndpointCandidates = nil
+            warpEndpointResults = []
+            warpEndpointResultSignature = nil
+            probeResults.removeValue(forKey: imported.id)
+            nodeExitLocations.removeValue(forKey: imported.id)
+            nodeExitNetworkEvidence.removeValue(forKey: imported.id)
+            warpExitIP = nil
+            persist()
+            detail = "已导入 WireGuard 配置，尚未进行真实 WARP 握手验证"
+        } catch {
+            detail = "WireGuard Profile 导入失败；原配置已保留"
+        }
+    }
+
+    func useLegacyWARPIdentity() {
+        guard configurationLoaded, hasImportedWARPProfile, canEditInactiveProxyProfiles,
+              !busy, !latencyTesting, !activationInProgress, !connectionTransition, !shuttingDownConnection else { return }
+        // The imported identity is removed only on this explicit user action.
+        nodes.removeAll { $0.id == HarborIndependentWARP.nodeID }
+        nodes.append(HarborIndependentWARP.node)
+        markMihomoCatalogPending()
+        store.wireGuardEndpointCandidates = nil
+        warpEndpointResults = []
+        warpEndpointResultSignature = nil
+        probeResults.removeValue(forKey: HarborIndependentWARP.nodeID)
+        nodeExitLocations.removeValue(forKey: HarborIndependentWARP.nodeID)
+        nodeExitNetworkEvidence.removeValue(forKey: HarborIndependentWARP.nodeID)
+        warpExitIP = nil
+        persist()
+        detail = "已恢复原 WARP MASQUE 配置模式"
+    }
+
+    /// Only tests the user's explicit candidates (including the current one).
+    /// No discovery requests or profile mutation during measurement.
+    func chooseWARPEndpointCandidates() async {
+        guard configurationLoaded, mihomoInstalled, !busy, !latencyTesting,
+              canEditInactiveProxyProfiles, !activationInProgress, !connectionTransition, !shuttingDownConnection,
+              let source = nodes.first(where: HarborWARPWireGuardProfile.isImportedNode),
+              let profile = try? HarborWARPWireGuardProfile.decode(node: source) else { return }
+        let alert = NSAlert()
+        alert.messageText = "WARP Endpoint 手动优选"
+        alert.informativeText = "输入已知 Endpoint，使用逗号分隔。含当前 Endpoint 最多 5 个；IPv6 使用 [地址]:端口。只测速，不自动切换。"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
+        field.stringValue = (store.wireGuardEndpointCandidates ?? [profile.endpointText]).prefix(5).joined(separator: ", ")
+        alert.accessoryView = field
+        alert.addButton(withTitle: "测试")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn,
+              !latencyTesting, !busy, canEditInactiveProxyProfiles,
+              !activationInProgress, !connectionTransition, !shuttingDownConnection,
+              nodes.first(where: HarborWARPWireGuardProfile.isImportedNode)?.endpointSignature == source.endpointSignature
+        else { return }
+        let profiles: [HarborWARPWireGuardProfile]
+        do { profiles = try profile.endpointCandidates(field.stringValue) }
+        catch { detail = "Endpoint 格式无效或超过 5 个，原配置未修改"; return }
+
+        let endpoints = profiles.map(\.endpointText)
+        if endpoints == store.wireGuardEndpointCandidates,
+           let checked = warpEndpointCheckedAt, checked >= probeNetworkChangedAt,
+           (0..<300).contains(Date.now.timeIntervalSince(checked)),
+           warpEndpointResultSignature == source.endpointSignature,
+           warpEndpointResults.count == endpoints.count {
+            latencySummary = "显示最近 5 分钟的 WARP Endpoint 验证结果"
+            return
+        }
+        store.wireGuardEndpointCandidates = endpoints
+        warpEndpointResults = []
+        warpEndpointResultSignature = nil
+        persist()
+
+        let cancellation = HarborLatencyCancellation()
+        let epoch = connectionCoordinator.networkEpoch
+        latencyCancellation = cancellation
+        latencyTesting = true
+        latencyStopping = false
+        latencyTotal = profiles.count
+        latencyCompleted = 0
+        latencyBatchIDs = [source.id]
+        latencySummary = "正在隔离测试 WARP Endpoint"
+        warpEndpointTesting = true
+        defer {
+            warpEndpointTesting = false
+            latencyTesting = false
+            latencyStopping = false
+            latencyBatchIDs = []
+            latencyTestingIDs = []
+            latencyCurrentID = nil
+            latencyCancellation = nil
+        }
+        var results: [WARPEndpointResult] = []
+        for profile in profiles {
+            guard !cancellation.isCancelled, !Task.isCancelled else { break }
+            guard let node = try? profile.node(),
+                  let batch = await HarborMihomoProbeBatch.start(nodes: [node], root: root,
+                    cancellation: cancellation, exposeProxy: true) else { break }
+            var latency: Int?
+            var failure: String?
+            if let port = batch.proxyPort {
+                let task = Task { await HarborWARPConnectivity.check(httpPort: port) }
+                let observer = cancellation.observe { task.cancel() }
+                let verified = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+                if let observer { cancellation.removeObserver(observer) }
+                if verified.verified {
+                    let report = await batch.measure(node, timeoutMilliseconds: 5_000, target: ordinaryProbeTarget)
+                    latency = report.milliseconds
+                    failure = report.failure
+                } else {
+                    failure = verified.reason
+                }
+            }
+            guard await batch.close() else {
+                latencySummary = "WARP 测速资源尚未完全回收，暂不应用结果"
+                return
+            }
+            guard !cancellation.isCancelled, !Task.isCancelled else { break }
+            results.append(.init(endpoint: profile.endpointText, milliseconds: latency, failure: failure))
+            latencyCompleted += 1
+        }
+        guard epoch == connectionCoordinator.networkEpoch,
+              nodes.first(where: HarborWARPWireGuardProfile.isImportedNode)?.endpointSignature == source.endpointSignature else {
+            latencySummary = "网络或 WARP 配置已变化，测试结果已作废"
+            return
+        }
+        warpEndpointResults = results.sorted {
+            ($0.milliseconds ?? Int.max, $0.endpoint) < ($1.milliseconds ?? Int.max, $1.endpoint)
+        }
+        warpEndpointResultSignature = source.endpointSignature
+        warpEndpointCheckedAt = .now
+        latencySummary = cancellation.isCancelled ? "WARP Endpoint 测试已取消，保留完成结果"
+            : "WARP Endpoint 测试：验证 \(results.count)/\(profiles.count)，通过 \(results.filter { $0.milliseconds != nil }.count)"
+    }
+
+    /// Apply only a completed measurement belonging to this identity.
+    /// The currently running data plane is never reconfigured by this action.
+    func applyWARPEndpoint(_ endpoint: String) {
+        guard configurationLoaded, canEditInactiveProxyProfiles, !busy, !latencyTesting,
+              !activationInProgress, !connectionTransition, !shuttingDownConnection,
+              let index = nodes.firstIndex(where: HarborWARPWireGuardProfile.isImportedNode),
+              let checked = warpEndpointCheckedAt, checked >= probeNetworkChangedAt,
+              (0..<300).contains(Date.now.timeIntervalSince(checked)),
+              nodes[index].endpointSignature == warpEndpointResultSignature,
+              warpEndpointResults.contains(where: { $0.endpoint == endpoint && $0.milliseconds != nil }),
+              let profile = try? HarborWARPWireGuardProfile.decode(node: nodes[index]),
+              let replacement = try? profile.replacingEndpoint(endpoint).node()
+        else { detail = "请先断开代理，并使用当前配置重新测试 Endpoint"; return }
+        guard replacement.endpointSignature != nodes[index].endpointSignature else { return }
+        var updated = nodes[index]
+        updated.host = replacement.host
+        updated.port = replacement.port
+        updated.credential = replacement.credential
+        nodes[index] = updated
+        markMihomoCatalogPending()
+        probeResults.removeValue(forKey: updated.id)
+        nodeExitLocations.removeValue(forKey: updated.id)
+        nodeExitNetworkEvidence.removeValue(forKey: updated.id)
+        warpEndpointResults = []
+        warpEndpointResultSignature = nil
+        warpExitIP = nil
+        persist()
+        detail = "WARP Endpoint 已保存，下次连接使用；账号及密钥保持不变"
+    }
+
+    /// Enrollment is only used by the explicit legacy MASQUE connection path.
+    func createLegacyWARPCredentials() async {
+        guard configurationLoaded, canEditInactiveProxyProfiles, !busy, !latencyTesting,
+              !activationInProgress, !connectionTransition, !shuttingDownConnection,
+              !hasImportedWARPProfile else { return }
+        if store.warpAccount != nil { detail = "已有 MASQUE 凭据，未重新注册"; return }
+        busy = true
+        defer { busy = false }
+        do {
+            _ = try await ensureWARPAccount(cancellation: HarborLatencyCancellation())
+            if store.warpEndpoint == nil { store.warpEndpoint = HarborWARPEndpoint(host: "162.159.198.2") }
+            persist()
+            detail = "MASQUE 凭据已保存，尚未连接或验证出口"
+        } catch { detail = "MASQUE 凭据创建失败：" + error.localizedDescription }
+    }
+
     private func ensureWARPAccount(
         cancellation: HarborLatencyCancellation
     ) async throws -> HarborWARPAccount {
@@ -535,29 +961,13 @@ final class HarborProxyManager: ObservableObject {
         return account
     }
 
-    /// Screening uses a shared temporary tunnel; the formal connection
-    /// path instead verifies resident candidates directly.
-    private func prepareIndependentVPNGateTunnel(
-        cancellation: HarborLatencyCancellation,
-        preferred: HarborWARPEndpoint? = nil
-    ) async throws -> HarborWARPDiscoveryPool.Lease {
-        let epoch = connectionCoordinator.networkEpoch
-        let account = try await ensureWARPAccount(cancellation: cancellation)
-        detail = "正在验证独立筛选通道，无需启用订阅节点"
-        let tunnel = try await warpDiscoveryPool.acquire(
-            account: account, preferred: preferred ?? store.warpEndpoint,
-            root: root, networkEpoch: epoch, cancellation: cancellation)
-        guard epoch == connectionCoordinator.networkEpoch, !shuttingDownConnection,
-              !cancellation.isCancelled, !Task.isCancelled else {
-            await tunnel.close()
-            throw CancellationError()
-        }
-        store.warpEndpoint = tunnel.profile.endpoint
-        persist()
-        return tunnel
-    }
-
     private func runningConfigMatches(_ id: String, path: URL?) -> Bool {
+        if let state = mihomoState {
+            guard state.ready, state.selectedID == id else { return false }
+            if id == HarborMihomoCatalog.automaticSelectionID { return state.routingPolicy?.automaticEnabled == true }
+            return state.selectedEndpointSignature != nil &&
+                nodes.first(where: { $0.id == id })?.endpointSignature == state.selectedEndpointSignature
+        }
         if let gatewayBackend {
             return gatewayBackend.nodeID == id && gatewayBackend.primary.configuration == path
                 && gatewayBackend.alive && nodes.first(where: { $0.id == id })?.endpointSignature == gatewayBackend.endpointSignature
@@ -573,11 +983,17 @@ final class HarborProxyManager: ObservableObject {
             ? HarborMihomoConfig.matches(configuration: data, node: node,
                                          underlaySocksPort: underlayPort.map { $0 + 1 },
                                          warpProfile: activeWARPProfile)
-            : HarborProxyRuntimeIdentity.matches(configuration: data, node: node)
+            : false
     }
 
-    private lazy var proxyDiagnostics = HarborProxyDiagnostics(
-        destination: root.appendingPathComponent("proxy-switch-diagnostics.log"))
+    var switchLogURL: URL { root.appendingPathComponent("proxy-switch-diagnostics.log") }
+    private lazy var proxyDiagnostics = HarborProxyDiagnostics(destination: switchLogURL)
+
+    private func reportSwitchFailure(_ id: String, stage: String, message: String, userInitiated: Bool) {
+        detail = message
+        if userInitiated { lastSwitchFailure = message }
+        proxyAudit("switch_failed", nodeID: id, note: "stage=\(stage)")
+    }
 
     /// Structured, bounded audit. Node IDs are hashed; error text, endpoints,
     /// subscription URLs and credentials never enter the journal.
@@ -615,38 +1031,33 @@ final class HarborProxyManager: ObservableObject {
         proxyDiagnostics.append(HarborProxyDiagnosticEvent(
             event: event, transactionID: transaction?.id, generation: transaction?.generation ?? connectionGeneration,
             engineID: gatewayBackend?.primary.id, nodeHash: marker,
-            engineType: gatewayBackend.map { $0.primary.kind == .xray ? "xray" : "mihomo" },
+            engineType: gatewayBackend?.primary.kind.rawValue ?? (mihomoState == nil ? nil : "mihomo"),
             connectionState: connectionPhase, networkEpoch: connectionCoordinator.networkEpoch,
             errorCategory: category, failureStage: fields["stage"], durationMilliseconds: elapsed,
             retryCount: gatewayHealthPolicy.recoveryAttempts, fields: fields))
     }
 
-    var coreInstalled: Bool {
-        let files = ["xray", "geoip.dat", "geosite.dat"]
-        return files.allSatisfy {
-            let path = root.appendingPathComponent($0).path
-            return $0 == "xray"
-                ? FileManager.default.isExecutableFile(atPath: path)
-                : FileManager.default.fileExists(atPath: path)
-        }
-    }
     var mihomoInstalled: Bool {
         FileManager.default.isExecutableFile(atPath: root.appendingPathComponent("mihomo").path)
     }
 
     func supportsCore(for node: HarborProxyNode) -> Bool {
-        (node.protocolName == "openvpn" || HarborIndependentWARP.isBuiltIn(node))
-            ? mihomoInstalled : coreInstalled
+        availableCores()(node)
     }
 
     private func availableCores() -> (HarborProxyNode) -> Bool {
-        let ordinary = coreInstalled
-        let openVPN = mihomoInstalled
-        return { $0.protocolName == "openvpn" ? openVPN : ordinary }
+        let native = mihomoInstalled
+        return { node in
+            guard native else { return false }
+            if node.protocolName == "openvpn" {
+                return (try? HarborNativeOpenVPN.outbound(for: node, name: "check", allowLegacyDefaults: true)) != nil
+            }
+            return HarborIndependentWARP.isBuiltIn(node) || (try? HarborMihomoCatalog.outbound(for: node)) != nil
+        }
     }
 
     /// Restores the packaged runtime without downloading or changing system proxy.
-    func installBundledXray() async {
+    func repairBundledMihomo() async {
         guard configurationLoaded, !busy, !latencyTesting, !exitGeoUpdating, !exitGeoCleaningUp,
               !installingCore, !running, child == nil, !connectionTransition, !bootstrapping,
               !HarborSystemProxy.hasBackup,
@@ -655,6 +1066,7 @@ final class HarborProxyManager: ObservableObject {
             return
         }
         await prepareBundledRuntimes(repair: true)
+        if !bootstrapped, mihomoInstalled { await bootstrap() }
     }
 
     private func prepareBundledRuntimes(repair: Bool = false) async {
@@ -666,48 +1078,25 @@ final class HarborProxyManager: ObservableObject {
             busy = false
             installingCore = false
         }
-        let root = root
-        let hadXray = coreInstalled
-        let hadMihomo = mihomoInstalled
-        let result = await Task.detached(priority: .utility) { () -> (changed: Bool, failures: [String]) in
-            var changed = false
-            var failures: [String] = []
-            do {
-                let source = try HarborXrayInstaller.bundledSource()
-                if repair || !HarborXrayInstaller.matchesBundle(at: root, source: source) {
-                    _ = try HarborXrayInstaller.installBundled(into: root, source: source)
-                    changed = true
-                }
-            } catch where !hadXray || repair {
-                failures.append("Xray：" + error.localizedDescription)
-            } catch {
-                if (try? HarborXrayInstaller.bundledSource()) != nil {
-                    failures.append("Xray 升级失败，保留原版本")
-                }
-            }
-            do {
-                let source = try HarborMihomoInstaller.bundledSource()
-                if repair || !HarborMihomoInstaller.matchesBundle(at: root, source: source) {
-                    try HarborMihomoInstaller.installBundled(into: root, source: source)
-                    changed = true
-                }
-            } catch where !hadMihomo || repair {
-                failures.append("Mihomo：" + error.localizedDescription)
-            } catch {
-                if (try? HarborMihomoInstaller.bundledSource()) != nil {
-                    failures.append("Mihomo 升级失败，保留原版本")
-                }
-            }
-            do { try HarborMihomoInstaller.prepareDataDirectory(root: root) }
-            catch { failures.append("Mihomo 地区资源暂不可用") }
-            return (changed, failures)
-        }.value
-        if !result.failures.isEmpty {
-            detail = result.failures.joined(separator: "；")
-        } else if repair || result.changed {
-            detail = "已校验并准备好内置 Xray 和 Mihomo"
-        }
+        do {
+            try await prepareMihomoFiles(repair: repair)
+            if repair { detail = "已修复内置 Mihomo" }
+        } catch { detail = error.localizedDescription }
     }
+
+    private func prepareMihomoFiles(repair: Bool = false, retainExecutable: Bool = false) async throws {
+        let root = root
+        try await Task.detached(priority: .utility) {
+            try HarborMihomoInstaller.preparePrivateRoot(root)
+            let source = try HarborMihomoInstaller.bundledSource()
+            if !retainExecutable, repair || !HarborMihomoInstaller.matchesBundle(at: root, source: source) {
+                try HarborMihomoInstaller.installBundled(into: root, source: source)
+            }
+            try HarborMihomoInstaller.installBundledGeoData(into: root, beside: source, repair: repair)
+            try HarborMihomoInstaller.prepareDataDirectory(root: root)
+        }.value
+    }
+
     /// Reconcile the persisted ownership snapshot immediately before a node
     /// operation. If another client (for example v2rayN) has replaced every
     /// Harbor listener, discard only Harbor's marker and leave that proxy
@@ -783,7 +1172,8 @@ final class HarborProxyManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshSystemProxyState(synchronizeOwnership: true)
-                await self.reconcileXrayLiveness()
+                self.lastActiveHealthCheckAt = nil
+                await self.reconcileCoreLiveness()
                 if let activeNode = self.activeNode {
                     self.enqueueExitGeoRefresh(for: [activeNode])
                 }
@@ -799,22 +1189,27 @@ final class HarborProxyManager: ObservableObject {
         cancelGatewayRecovery(reset: false)
         activeHealthCancellation?.cancel()
         connectionCoordinator.networkChanged()
-        formalWARPDiscovery.invalidate()
-        warpDiscoveryPool.invalidate()
         cancelActiveExitClassification()
         gatewayBackend?.observedExitIP = nil
+        mihomoObservedExitIP = nil
+        warpExitIP = nil
         activationPreflightCancellation?.cancel()
+        if configurationLoaded {
+            invalidateNetworkMeasurements()
+            persist()
+        }
         if !online {
-            if localGateway != nil {
+            if running || localGateway != nil {
                 healthy = false
                 checkingConnectivity = false
                 connectionPhase = .offline
                 status = "网络离线 · 已暂停恢复"
             }
-        } else if gatewayBackend != nil {
+        } else if running {
+            healthy = false
             lastActiveHealthCheckAt = nil
             connectionPhase = .degraded
-            scheduleGatewayRecovery(.recheck(afterSeconds: 0))
+            if gatewayBackend != nil { scheduleGatewayRecovery(.recheck(afterSeconds: 0)) }
         }
         refreshProbeNetwork()
     }
@@ -841,7 +1236,7 @@ final class HarborProxyManager: ObservableObject {
         if case .cooldown = action {
             connectionPhase = .failed
             status = "代理恢复失败 · 退避中"
-            detail = "将在 \(delay) 秒后重新尝试当前节点，未绕过代理"
+            detail = "将在 \(delay) 秒后重新尝试当前节点"
         }
         gatewayRecoveryTask = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
@@ -883,52 +1278,7 @@ final class HarborProxyManager: ObservableObject {
                   self.connectionGeneration == generation,
                   self.activeNodeID == nodeID, !self.healthy else { return }
             self.proxyAudit("gateway_recovery_failed", nodeID: nodeID)
-            if self.gatewayHealthPolicy.recoveryAttempts >= HarborProxyHealthPolicy.recoveryLimit {
-                await self.tryAuthorizedFallback(from: nodeID)
-                guard !self.shuttingDownConnection, !Task.isCancelled,
-                      self.gatewayRecoveryToken == token, self.connectionGeneration == generation,
-                      self.activeNodeID == nodeID, !self.healthy else { return }
-            }
             self.scheduleGatewayRecovery(self.gatewayHealthPolicy.recoveryFailed())
-        }
-    }
-
-    /// At most three distinct explicitly authorized backups per manual
-    /// connection, at least 60 seconds apart. Never infer authorization
-    /// from favorites or subscription membership.
-    private func tryAuthorizedFallback(from nodeID: String) async {
-        guard fallbackPolicy.enabled, networkOnline, !shuttingDownConnection,
-              !connectionTransition, !activationInProgress, !connectionCoordinator.hasPending,
-              let original = activeNode, original.id == nodeID,
-              let backend = gatewayBackend, backend.nodeID == nodeID,
-              let ip = backend.observedExitIP,
-              let evidence = nodeExitNetworkEvidence[nodeID],
-              evidence.networkEpoch == connectionCoordinator.networkEpoch,
-              let constraint = HarborProxyFallbackPolicy.ExitConstraint(evidence: evidence, observedIP: ip)
-        else { return }
-        if let lastFallbackAttempt, lastFallbackAttempt.duration(to: .now) < .seconds(60) { return }
-        attemptedFallbackIDs.insert(nodeID)
-        guard attemptedFallbackIDs.count < 4 else { return }
-        let candidates = nodes.filter {
-            $0.id != nodeID && !attemptedFallbackIDs.contains($0.id)
-                && fallbackPolicy.permits(nodeID: $0.id, signature: $0.endpointSignature)
-                && $0.protocolName == original.protocolName
-                && supportsCore(for: $0)
-        }.sorted { $0.id < $1.id }
-        guard let candidate = candidates.first else { return }
-        attemptedFallbackIDs.insert(candidate.id)
-        lastFallbackAttempt = .now
-        switchingNodeID = candidate.id
-        status = "正在验证已授权备用节点"
-        proxyAudit("authorized_fallback_started", nodeID: candidate.id)
-        await HarborProbeScope.$priority.withValue(.recovery) {
-            await activateOne(candidate.id, restart: true, userInitiated: false, fallback: constraint)
-        }
-        if !activationInProgress { switchingNodeID = nil }
-        if activeNodeID == candidate.id && healthy {
-            proxyAudit("authorized_fallback_succeeded", nodeID: candidate.id)
-        } else {
-            proxyAudit("authorized_fallback_rejected", nodeID: candidate.id)
         }
     }
 
@@ -938,21 +1288,35 @@ final class HarborProxyManager: ObservableObject {
         guard store.probeNetworkFingerprint != key else { return }
         if store.probeNetworkFingerprint != nil {
             connectionCoordinator.networkChanged()
-            formalWARPDiscovery.invalidate()
-            warpDiscoveryPool.invalidate()
+            gatewayHealthPolicy.networkChanged(online: networkOnline)
+            cancelGatewayRecovery(reset: false)
             cancelActiveExitClassification()
             gatewayBackend?.observedExitIP = nil
+            mihomoObservedExitIP = nil
             activeHealthCancellation?.cancel()
             activationPreflightCancellation?.cancel()
-            probeNetworkChangedAt = .now
-            cancelLatencyTests()
-            cancelAllExitGeoWork()
-            nodeServerResolvedAt.removeAll()
-            scheduleGeoIPRefresh()
-            if running { lastActiveHealthCheckAt = nil }
+            invalidateNetworkMeasurements()
+            if running {
+                healthy = false
+                lastActiveHealthCheckAt = nil
+                connectionPhase = networkOnline ? .degraded : .offline
+                if gatewayBackend != nil { scheduleGatewayRecovery(.recheck(afterSeconds: 0)) }
+            }
         }
         store.probeNetworkFingerprint = key
         persist()
+    }
+
+    private func invalidateNetworkMeasurements() {
+        probeNetworkChangedAt = .now
+        warpEndpointResults = []
+        warpEndpointResultSignature = nil
+        warpEndpointCheckedAt = nil
+        cancelLatencyTests()
+        vpnGateDownloadCancellation?.cancel()
+        cancelAllExitGeoWork()
+        nodeServerResolvedAt.removeAll()
+        scheduleGeoIPRefresh()
     }
 
     /// SystemConfiguration reads are intentionally centralized here instead
@@ -963,6 +1327,13 @@ final class HarborProxyManager: ObservableObject {
         let usesManagedListener = hasBackup && HarborSystemProxy.currentUsesManagedListener
         if synchronizeOwnership {
             systemManaged = owned
+            if owned, hasMihomoRuntime, !systemBypassSyncFailed {
+                showSystemRoutingConflicts(HarborSystemProxy.activeBypassConflicts(
+                    forcedDomains: activePolicy?.forcedDomains ?? forcedProxyDomains))
+            } else if !owned {
+                systemBypassSyncFailed = false
+                showSystemRoutingConflicts([])
+            }
         }
         requiresRecovery = HarborProxyRecoveryPolicy.requiresRecovery(
             hasBackup: hasBackup,
@@ -972,6 +1343,28 @@ final class HarborProxyManager: ObservableObject {
             currentUsesManagedListener: usesManagedListener
         )
         systemProxyDescription = HarborSystemProxy.activeProxyDescription()
+    }
+
+    private func restoreFailedSystemProxy(port: Int) async {
+        let resident = hasMihomoRuntime
+        guard (resident || networkOnline), !healthy, !connectionTransition, !activationInProgress,
+              !shuttingDownConnection, HarborSystemProxy.ownedHTTPPort == port else { return }
+        connectionTransition = true
+        defer {
+            connectionTransition = false
+            refreshSystemProxyState(synchronizeOwnership: true)
+        }
+        do {
+            let restored = try await (resident ? HarborSystemProxy.restoreDeadManagedListener(port)
+                                               : HarborSystemProxy.restoreFailedListener(port))
+            if restored {
+                detail = "当前代理不可用，已恢复原 macOS 网络设置"
+                proxyAudit("system_proxy_restored_on_failure", nodeID: activeNodeID)
+            }
+        } catch {
+            detail = "当前代理不可用，系统代理恢复失败：" + error.localizedDescription
+            proxyAudit("system_proxy_restore_failed", nodeID: activeNodeID, note: "code=\((error as NSError).code)")
+        }
     }
 
     private init() {
@@ -986,24 +1379,53 @@ final class HarborProxyManager: ObservableObject {
     }
 
     func retryConfigurationLoad() async {
+        bootstrapRetryCount = 0
         await bootstrap(retryConfiguration: true)
         await refreshCommunitySourcesIfNeeded()
     }
 
     func bootstrap(retryConfiguration: Bool = false) async {
-        guard !bootstrapped, !bootstrapping,
+        guard !bootstrapped, !bootstrapping, !quittingApplication, !shuttingDownConnection,
               retryConfiguration || configurationLoadError == nil else { return }
         NSLog("HarborProxy lifecycle: bootstrap entered")
         bootstrapping = true
-        defer { bootstrapping = false }
+        connectionPhase = .preparing
+        status = "正在启动 Mihomo"
+        detail = status
+        defer {
+            bootstrapping = false
+            scheduleSubscriptionRefresh()
+            scheduleAutomaticLatency()
+        }
         startSystemProxyMonitoring()
         refreshSystemProxyState(synchronizeOwnership: true)
         let probeRoot = root
         var resident: HarborProxyAgentSnapshot?
-        if FileManager.default.fileExists(atPath: HarborProxyAgentConstants.journalURL.path) {
-            do { resident = try await HarborProxyAgentClient.shared.inspect() }
+        refreshLoginServiceStatus()
+        if (FileManager.default.fileExists(atPath: HarborProxyAgentConstants.journalURL.path)
+            || FileManager.default.fileExists(atPath: HarborProxyAgentConstants.mihomoJournalURL.path))
+            && !HarborProxyLoginPolicy.isQuiescent(root: HarborProxyAgentConstants.root) {
+            do {
+                resident = try await HarborProxyAgentClient.shared.inspect()
+                bootstrapRetryCount = 0
+            }
             catch {
-                detail = "独立代理服务记录尚未确认，已暂停启动清理：" + error.localizedDescription
+                connectionPhase = .recovering
+                detail = "正在确认独立代理服务，暂缓清理运行记录：" + error.localizedDescription
+                proxyAudit("resident_startup_unavailable", note: "code=\((error as NSError).code)")
+                if let port = HarborSystemProxy.ownedHTTPPort,
+                   !portListening(port) || !portListening(port + 1) {
+                    await restoreFailedSystemProxy(port: port)
+                }
+                switch error {
+                case is HarborProxyAgentTransport.Failure,
+                     HarborProxyAgentClient.Failure.remote("AGENT_STARTING"),
+                     HarborProxyAgentClient.Failure.registrationFailed:
+                    scheduleBootstrapRetry()
+                default:
+                    connectionPhase = .failed
+                    configurationLoadError = detail
+                }
                 return
             }
         }
@@ -1027,21 +1449,40 @@ final class HarborProxyManager: ObservableObject {
                 nodeExitLocations = state.nodeExitLocations ?? [:]
                 nodeExitNetworkEvidence = state.nodeExitNetworkEvidence ?? [:]
                 probeResults = state.probeResults ?? [:]
+                if store.lastVPNGateUnderlayProbeRouteID == nil {
+                    store.lastVPNGateUnderlayProbeRouteID = nodes.lazy
+                        .filter { $0.security.hasPrefix("vpngate-") }
+                        .compactMap { self.probeResults[$0.id] }
+                        .filter { $0.probeRouteID?.hasPrefix("underlay:") == true }
+                        .max { ($0.effectiveRealCheckedAt ?? .distantPast) < ($1.effectiveRealCheckedAt ?? .distantPast) }?.probeRouteID
+                }
+                downloadResults = state.downloadResults ?? [:]
                 subscriptions = state.subscriptions
                 subscriptionUpdatedAt = state.subscriptionUpdatedAt ?? [:]
+                subscriptionAutoRefresh = state.subscriptionAutoRefresh ?? true
+                scheduledLatencyEnabled = state.scheduledLatencyEnabled == true
+                latencyAfterSubscriptionRefresh = state.latencyAfterSubscriptionRefresh == true
+                if let last = state.lastScheduledLatencyAt, last > .now { store.lastScheduledLatencyAt = .now }
+                probeLimits = (state.probeLimits ?? HarborProxyProbeLimits()).bounded()
                 probeNetworkChangedAt = state.probeNetworkChangedAt ?? .distantPast
-                selectedID = state.selectedID
                 vpnGateUnderlayNodeID = state.vpnGateUnderlayNodeID
-                routingRules = state.routingRules
-                autoManageSystemProxy = state.autoManageSystemProxy ?? true
-                resumeConnectionOnLaunch = state.resumeConnectionOnLaunch ?? HarborSystemProxy.hasBackup
-                fallbackPolicy = state.fallbackPolicy ?? HarborProxyFallbackPolicy()
+                vpnGateConnectionPreference = state.vpnGateFetchThroughCurrentProxy == true
+                    ? .currentNode : (state.vpnGateConnectionPreference ?? .direct)
+                if let url = state.ordinaryProbeURL.flatMap(HarborProxyRealPingTarget.validatedHTTPS) {
+                    ordinaryProbeTarget = url
+                }
+                routingMode = state.routingMode ?? (state.routingRules ? .rules : .global)
+                autoManageSystemProxy = state.autoManageSystemProxy ?? false
+                resumeNativeSelectionOnLaunch = state.resumeNativeSelectionOnLaunch == true
+                switchMode = state.switchMode ?? .immediate
+                automaticScope = state.automaticScope ?? .all
                 configuredHTTPPort = (try? HarborProxyPortPolicy.validate(
                     httpPort: state.httpListenPort ?? HarborProxyPortPolicy.defaultHTTPPort
                 )) ?? HarborProxyPortPolicy.defaultHTTPPort
                 forcedProxyDomains = (try? HarborProxyDomainRules.normalized(
                     state.forcedProxyDomains ?? HarborProxyDomainRules.defaults
                 )) ?? HarborProxyDomainRules.defaults
+                directProxyDomains = (try? HarborProxyDomainRules.normalized(state.directProxyDomains ?? [])) ?? []
                 let favorites = favoriteNodeIDs
                 let distinct = HarborProxyNodeDeduplication.coalesce(
                     nodes, withinSubscriptions: true
@@ -1082,160 +1523,83 @@ final class HarborProxyManager: ObservableObject {
         startSystemProxyMonitoring()
         refreshSystemProxyState(synchronizeOwnership: true)
         startupTrace("bootstrap-entered")
-        var migration: LegacyMigration?
-        if FileManager.default.fileExists(atPath: legacyMigrationURL.path) {
-            guard let data = try? Data(contentsOf: legacyMigrationURL), data.count <= 4096,
-                  let saved = try? JSONDecoder().decode(LegacyMigration.self, from: data),
-                  [saved.oldPort, saved.stagingPort, saved.targetPort].allSatisfy({ (1024...65534).contains($0) }),
-                  abs(saved.stagingPort - saved.oldPort) > 1,
-                  abs(saved.stagingPort - saved.targetPort) > 1 else {
-                detail = "旧代理迁移记录无法核对，已停止自动清理"
+        guard !shuttingDownConnection else { return }
+        if priorMihomoStage.exists || hasMihomoRuntime || HarborSystemProxy.hasBackup ||
+            FileManager.default.fileExists(atPath: runtimeRecordURL.path) ||
+            FileManager.default.fileExists(atPath: legacyMigrationURL.path) ||
+            resident.map({ !$0.gateways.isEmpty || !$0.engines.isEmpty || !($0.pendingLaunchPorts ?? [:]).isEmpty }) == true {
+            detail = "正在关闭上次留下的代理"
+            connectionTransition = true
+            let released = await releaseOwnedProxy(recovered: resident)
+            connectionTransition = false
+            guard released else {
+                connectionPhase = .failed
+                scheduleBootstrapRetry()
                 return
             }
-            migration = saved
-            if FileManager.default.fileExists(atPath: runtimeRecordURL.path) {
-                let stagedRoute = resident?.gateways.first(where: { $0.port == saved.stagingPort })
-                let stagedCommitted = stagedRoute?.route != nil &&
-                    stagedRoute?.routingBackendID == stagedRoute?.route?.primaryID && stagedRoute?.ready == true
-                if HarborSystemProxy.referencesListener(saved.oldPort) || !stagedCommitted {
-                    // The system still points at the legacy listener, or the
-                    // staged route never became live. Never
-                    // adopt a staging route as though it had replaced it.
-                    if HarborSystemProxy.referencesListener(saved.stagingPort) {
-                        detail = "旧入口和迁移入口均被引用，保留两个入口，请先恢复系统代理"
-                        return
-                    }
-                    if let current = resident {
-                        runtimeSupervisor.adoptSnapshot(current)
-                        for entry in current.gateways {
-                            guard entry.port == saved.stagingPort,
-                                  let gateway = try? HarborAgentGateway(httpPort: entry.port),
-                                  await gateway.stop() else {
-                                detail = "迁移入口回收未确认，保留旧连接"
-                                return
-                            }
-                        }
-                        guard await runtimeSupervisor.reap(excluding: []) else {
-                            detail = "迁移候选尚未清理，保留旧连接"; return
-                        }
-                        resident = nil
-                        HarborProxyAgentClient.shared.disconnect()
-                    }
-                    try? FileManager.default.removeItem(at: legacyMigrationURL)
-                    migration = nil
-                } else {
-                    await cleanupOrphan()
-                    guard !FileManager.default.fileExists(atPath: runtimeRecordURL.path) else {
-                        detail = "旧内核清理未确认，保留迁移入口与记录"
-                        return
-                    }
-                }
-            }
         }
-        if let resident {
-            runtimeSupervisor.adoptSnapshot(resident)
-            if !resident.gateways.isEmpty {
-                guard adoptResidentProxy(resident) else {
-                    detail = "独立代理服务状态尚未确认，保留入口与内核记录"
-                    return
-                }
-                if let migration, let backend = gatewayBackend {
-                    if localPort == migration.stagingPort {
-                        await finishLegacyMigration(migration, policy: backend.policy)
-                    } else if localPort == migration.targetPort {
-                        if let extra = migrationGateway, extra.port == migration.stagingPort,
-                           await extra.stop() { migrationGateway = nil }
-                        if migrationGateway == nil {
-                            try? FileManager.default.removeItem(at: legacyMigrationURL)
-                        }
-                    }
-                }
-                bootstrapped = true
-                startLivenessMonitoring()
-                scheduleGeoIPRefresh()
-                if running, let activeNode { enqueueExitGeoRefresh(for: [activeNode]) }
-                if !running, resumeConnectionOnLaunch, let selectedNode {
-                    await queueActivation(selectedNode.id, restart: false, userInitiated: false)
-                }
-                return
-            }
-            guard await runtimeSupervisor.reap(excluding: []) else {
-                detail = "独立代理服务遗留内核尚未清理"; return
-            }
-            HarborProxyAgentClient.shared.disconnect()
-        }
-        // Prefer adopting an unchanged Harbor-owned proxy from the previous
-        // session. Recovery does not need macOS authorization and leaves the
-        // fixed listener ports intact while Xray is safely re-started.
-        if HarborSystemProxy.hasBackup {
-            NSLog("HarborProxy lifecycle: backup exists, checking macOS ownership")
-            // Network service selection may lag the app launch. Recheck before
-            // deciding that the original proxy snapshot is no longer owned.
-            var ownedPort = HarborSystemProxy.ownedHTTPPort
-            if ownedPort == nil {
-                for _ in 0..<3 where ownedPort == nil {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    ownedPort = HarborSystemProxy.ownedHTTPPort
-                }
-            }
-            if let ownedPort,
-               (try? HarborProxyPortPolicy.validate(httpPort: ownedPort)) != nil {
-                configuredHTTPPort = ownedPort
-                systemManaged = true
-                autoManageSystemProxy = true
-                persist()
-                detail = "正在恢复上次使用的代理节点和系统代理"
-            } else {
-                do {
-                    try await HarborSystemProxy.restore()
-                    systemManaged = false
-                    refreshSystemProxyState()
-                    detail = "上次退出的系统代理已恢复"
-                } catch {
-                    refreshSystemProxyState()
-                    detail = "系统代理无法自动恢复（不会弹出授权）：" + error.localizedDescription
-                    startupTrace("postponed-proxy-recovery")
-                    NSLog("HarborProxy bootstrap postponed: system proxy restore unavailable")
-                    return
-                }
-            }
-        }
-        startupTrace("trying-adoption")
-        NSLog("HarborProxy lifecycle: checking existing Xray")
-        if await adoptExistingXray() {
-            refreshSystemProxyState()
-            pruneRetiredProfiles(keeping: [activeNodeID, vpnGateUnderlayNodeID])
-            startupTrace("adopted-existing-xray")
-            bootstrapped = true
-            scheduleGeoIPRefresh()
-            if let activeNode { enqueueExitGeoRefresh(for: [activeNode]) }
-            scheduleLegacyRealPingRetest()
-            Task { [weak self] in await self?.retryDueFailedNodes() }
-            return
-        }
-        await cleanupOrphan()
-        startupTrace("after-orphan-cleanup")
-        guard !FileManager.default.fileExists(atPath: runtimeRecordURL.path) else {
-            detail = "旧 Xray 未清理，稍后可重试恢复代理"
-            startupTrace("postponed-xray-cleanup")
-            NSLog("HarborProxy bootstrap postponed: previous Xray still recorded")
-            return
-        }
+
+        guard !shuttingDownConnection else { return }
         await prepareBundledRuntimes()
-        pruneRetiredProfiles(keeping: resumeConnectionOnLaunch ? [selectedID, vpnGateUnderlayNodeID] : [])
-        bootstrapped = true
-        startupTrace("starting-selected-node")
-        NSLog("HarborProxy lifecycle: cleanup complete, resuming selected node")
-        // Restore the user's last active node *and* prior system-proxy intent.
-        // Automatic system changes are always noninteractive and never take
-        // over a proxy managed by another app.
-        if !connectionCoordinator.hasPending, resumeConnectionOnLaunch,
-           let selectedNode, supportsCore(for: selectedNode) {
-            await queueActivation(selectedNode.id, restart: false, userInitiated: false)
+        guard !shuttingDownConnection else { return }
+        selectedID = nil
+        pruneRetiredProfiles(keeping: [vpnGateUnderlayNodeID])
+        do {
+            guard mihomoInstalled else { throw HarborProxyError.invalid("Mihomo 内核或地区资源未就绪") }
+            let agent = try await HarborProxyAgentClient.shared.ensureMihomoAgent(requiringIdleStart: true)
+            guard !shuttingDownConnection else { return }
+            guard agent.gateways.isEmpty, agent.engines.isEmpty,
+                  (agent.pendingLaunchPorts ?? [:]).isEmpty, agent.mihomoResident == nil else {
+                throw HarborProxyError.invalid("上一次运行尚未清理")
+            }
+            let policy = await desiredRoutingPolicy()
+            guard !shuttingDownConnection else { return }
+            _ = try await startMihomo(policy: policy, selectedID: nil)
+            startLivenessMonitoring()
+            bootstrapped = true
+            bootstrapRetryCount = 0
+            startupTrace("mihomo-ready")
+            if resumeNativeSelectionOnLaunch, !activationInProgress,
+               let saved = store.lastNativeSelection,
+               nodes.contains(where: { $0.id == saved.nodeID && $0.endpointSignature == saved.endpointSignature &&
+                   HarborMihomoCatalog.permitsAutomaticProbes(protocolName: $0.protocolName) }) {
+                await queueActivation(saved.nodeID, restart: false, userInitiated: false)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard !shuttingDownConnection else { return }
+            connectionPhase = .failed
+            status = "Mihomo 启动失败"
+            detail = error.localizedDescription
+            switch error {
+            case is HarborProxyAgentTransport.Failure,
+                 HarborProxyAgentClient.Failure.remote("AGENT_STARTING"),
+                 HarborProxyAgentClient.Failure.registrationFailed:
+                scheduleBootstrapRetry()
+            default: break
+            }
         }
         scheduleGeoIPRefresh()
         scheduleLegacyRealPingRetest()
-        Task { [weak self] in await self?.retryDueFailedNodes() }
+    }
+
+    private func scheduleBootstrapRetry() {
+        guard bootstrapRetryTask == nil, !shuttingDownConnection else { return }
+        guard bootstrapRetryCount < 10 else {
+            connectionPhase = .failed
+            configurationLoadError = "代理服务多次未响应，请重新读取代理配置。"
+            return
+        }
+        bootstrapRetryCount += 1
+        let delay = min(8, bootstrapRetryCount)
+        bootstrapRetryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard let self else { return }
+            self.bootstrapRetryTask = nil
+            guard !self.shuttingDownConnection else { return }
+            await self.bootstrap()
+        }
     }
 
     private func residentBackend(_ route: HarborProxyAgentRoute) -> GatewayBackend? {
@@ -1250,7 +1614,448 @@ final class HarborProxyManager: ObservableObject {
             underlayID: route.underlayNodeID, warp: warp,
             warpExitIP: route.nodeID == HarborIndependentWARP.nodeID ? route.observedExitIP : nil,
             policy: RoutingPolicy(ruleMode: route.ruleMode, forcedDomains: route.forcedDomains,
-                                  localHostAddresses: route.localHostAddresses))
+                                  localHostAddresses: route.localHostAddresses),
+            nativeUnderlaySignature: route.nativeUnderlaySignature)
+    }
+
+    // MARK: - Network Proxy 3.0 resident data plane
+
+    /// Only the Agent's actual selection may update the visible runtime.
+    private func adoptMihomoState(_ state: HarborMihomoResidentSnapshot) {
+        let previous = mihomoState
+        if state.catalogRevision != mihomoCatalogRevision {
+            mihomoCatalogSignatures.removeAll()
+            mihomoCatalogRevision = state.catalogRevision
+        }
+        mihomoState = state
+        if previous?.ready != true, state.ready {
+            residentCatalogPending = true
+            catalogRetryAfter = .now
+        }
+        if automaticMemberID != state.automaticNodeID { automaticMemberID = state.automaticNodeID }
+        if automaticCandidateCount != state.automaticCandidateCount { automaticCandidateCount = state.automaticCandidateCount }
+        let changed = previous?.pid != state.pid || previous?.selectedID != state.selectedID ||
+            previous?.selectedEndpointSignature != state.selectedEndpointSignature || previous?.ready != state.ready ||
+            previous?.auxiliaryRouteID != state.auxiliaryRouteID ||
+            previous?.automaticNodeID != state.automaticNodeID
+        running = true // A retained recovery record still needs explicit stop.
+        if let port = state.httpPort {
+            localPort = port
+            configuredHTTPPort = port
+        }
+        if let policy = state.routingPolicy {
+            activePolicy = RoutingPolicy(ruleMode: policy.ruleMode, forcedDomains: policy.forcedDomains,
+                                         localHostAddresses: policy.localHostAddresses, directDomains: policy.directDomains ?? [],
+                                         directMode: policy.directMode == true, automaticEnabled: policy.automaticEnabled == true)
+        } else {
+            activePolicy = nil
+        }
+        if state.ready {
+            activeNodeID = state.selectedID
+            if let id = state.selectedID, nodes.contains(where: { $0.id == id }) { selectedID = id }
+        }
+        if changed || !state.ready || state.selectedID.map({ !runningConfigMatches($0, path: nil) }) == true {
+            if changed {
+                connectionGeneration &+= 1
+                mihomoObservedExitIP = nil
+                warpExitIP = nil
+                activeHealthCancellation?.cancel()
+                cancelActiveExitClassification()
+                lastSuccessfulHealthCheckAt = nil
+            }
+            healthy = false
+            residentConnectivitySummary = nil
+            checkingConnectivity = false
+            lastActiveHealthCheckAt = nil
+            if mihomoWaitingForNode {
+                connectionPhase = .stopped
+                status = "Mihomo 就绪"
+                detail = "请选择节点连接"
+            } else {
+                connectionPhase = networkOnline ? (state.ready ? .degraded : .recovering) : .offline
+                status = state.ready ? "节点已切换 · 待网络验证" : "常驻内核正在恢复"
+                detail = state.recoveryError == nil ? status : "常驻内核恢复未确认，请检查连接或安全停止"
+            }
+            if state.recoveryError == "RESIDENT_RESTART_LIMIT" {
+                connectionPhase = .failed
+                status = "自动重启已暂停"
+                detail = "常驻内核已达到重启上限，请清理连接后重新启用"
+            }
+        }
+        refreshSystemProxyState(synchronizeOwnership: true)
+    }
+
+    private func nativeCatalog(excluding removedIDs: Set<String> = [], hostOverrides: [String: [String]]? = nil)
+        async throws -> (nodes: [HarborProxyNode], signatures: [String: String], requestedAutomaticIDs: [String]?) {
+        let source = nodes
+        let port = localPort ?? configuredHTTPPort
+        let hosts = hostOverrides ?? activePolicy?.localHostAddresses ?? [:]
+        let scope = automaticScope
+        let favorites = scope == .favorites ? favoriteNodeIDs : []
+        return try await Task.detached(priority: .utility) {
+            let supported = source.filter {
+                !removedIDs.contains($0.id) &&
+                    !HarborGatewayConfiguration.conflictsWithLocalListener(host: $0.host, port: $0.port,
+                        httpPort: port, hosts: hosts) && (try? HarborMihomoCatalog.outbound(for: $0)) != nil
+            }
+            guard supported.count <= 10000 else {
+                throw HarborProxyError.invalid("原生节点目录超过常驻核心上限")
+            }
+            let bytes = try JSONEncoder().encode(supported)
+            // Leave room for the RPC envelope and routing policy.
+            guard bytes.count < HarborProxyCatalogTransfer.totalLimit - 65536 else {
+                throw HarborProxyError.invalid("原生节点目录超过分片传输总量上限，未修改当前连接")
+            }
+            let signatures = Dictionary(supported.map { ($0.id, $0.endpointSignature) },
+                uniquingKeysWith: { first, _ in first })
+            let requestedIDs = scope == .all ? nil : Array(supported.lazy.filter {
+                scope.includes($0, favorites: favorites) &&
+                    HarborMihomoCatalog.permitsAutomaticProbes(protocolName: $0.protocolName)
+            }.prefix(HarborMihomoCatalog.automaticCandidateLimit).map(\.id))
+            return (supported, signatures, requestedIDs)
+        }.value
+    }
+
+    private func rememberMihomoCatalog(_ signatures: [String: String], state: HarborMihomoResidentSnapshot) {
+        mihomoCatalogSignatures = signatures
+        if let id = state.selectedID {
+            // The Agent deliberately retains the old active endpoint on a
+            // subscription update, even if the incoming node uses the same ID.
+            mihomoCatalogSignatures[id] = state.selectedEndpointSignature
+        }
+        mihomoCatalogRevision = state.catalogRevision
+    }
+
+    @discardableResult
+    private func synchronizeMihomoCatalog(excluding removedIDs: Set<String> = [],
+                                         requireAutomaticCandidates: Bool = false) async throws -> HarborMihomoResidentSnapshot {
+        guard mihomoState?.ready == true, !shuttingDownConnection else {
+            throw HarborProxyError.invalid("常驻代理尚未就绪")
+        }
+        let previousTransition = connectionTransition
+        connectionTransition = true
+        defer { connectionTransition = previousTransition }
+        let change = catalogChange
+        let catalog = try await nativeCatalog(excluding: removedIDs)
+        guard !shuttingDownConnection, mihomoState?.ready == true else { throw CancellationError() }
+        if requireAutomaticCandidates, catalog.requestedAutomaticIDs?.isEmpty == true {
+            throw HarborProxyError.invalid("所选范围没有可参与自动选点的节点")
+        }
+        let state = try await HarborProxyAgentClient.shared.updateMihomo(
+            nodes: catalog.nodes, requestedAutomaticIDs: catalog.requestedAutomaticIDs)
+        adoptMihomoState(state)
+        guard state.requestedAutomaticIDs == catalog.requestedAutomaticIDs else {
+            throw HarborProxyError.invalid("后台服务未确认自动选点范围")
+        }
+        rememberMihomoCatalog(catalog.signatures, state: state)
+        if removedIDs.isEmpty, change == catalogChange { residentCatalogPending = false }
+        return state
+    }
+
+    private func markMihomoCatalogPending() {
+        catalogChange &+= 1
+        if hasMihomoRuntime {
+            residentCatalogPending = true
+            catalogRetryAfter = .now
+        }
+    }
+
+    private func applyPendingMihomoCatalog() async {
+        guard configurationLoaded, residentCatalogPending, mihomoState?.ready == true, !busy,
+              !activationInProgress, !connectionTransition, !shuttingDownConnection,
+              .now >= catalogRetryAfter else { return }
+        catalogRetryAfter = .now + .seconds(10)
+        do { _ = try await synchronizeMihomoCatalog() }
+        catch { proxyAudit("resident_catalog_pending") }
+    }
+
+    private func startMihomo(policy: RoutingPolicy, selectedID: String?,
+                             auxiliaryNode: HarborProxyNode? = nil,
+                             relayRoute: HarborVPNGateResidentRoute? = nil,
+                             transactionValid: () -> Bool = { true }) async throws -> HarborMihomoResidentSnapshot {
+        let port = configuredHTTPPort
+        guard !portListening(port), !portListening(port + 1),
+              !HarborSystemProxy.referencesListener(port) else {
+            throw HarborProxyError.invalid("固定代理端口正在使用")
+        }
+        guard let controlPort = (19400...19599).first(where: {
+            $0 != port && $0 != port + 1 && !portListening($0)
+        }) else { throw HarborProxyError.invalid("没有可用的本地控制端口") }
+        let change = catalogChange
+        let catalog = try await nativeCatalog(hostOverrides: policy.localHostAddresses)
+        guard !shuttingDownConnection, transactionValid() else { throw CancellationError() }
+        let profiles = catalog.nodes + (auxiliaryNode.map { [$0] } ?? [])
+        connectionPhase = .preparing
+        let state = try await HarborProxyAgentClient.shared.startMihomo(nodes: profiles,
+            selectedID: selectedID, httpPort: port, controllerPort: controlPort, ruleMode: policy.ruleMode,
+            forcedDomains: policy.forcedDomains, localHostAddresses: policy.localHostAddresses,
+            relayRoute: relayRoute, resumeAtLogin: false, directDomains: policy.directDomains,
+            directMode: policy.directMode, requestedAutomaticIDs: catalog.requestedAutomaticIDs)
+        adoptMihomoState(state)
+        guard state.requestedAutomaticIDs == catalog.requestedAutomaticIDs else {
+            throw HarborProxyError.invalid("后台服务未确认自动选点范围")
+        }
+        rememberMihomoCatalog(catalog.signatures, state: state)
+        if change == catalogChange { residentCatalogPending = false }
+        return state
+    }
+
+    private func activateMihomo(_ node: HarborProxyNode?, policy: RoutingPolicy, userInitiated: Bool,
+                                transactionValid: () -> Bool,
+                                relayRoute: HarborVPNGateResidentRoute? = nil) async {
+        let client = HarborProxyAgentClient.shared
+        let id = node?.id ?? HarborMihomoCatalog.automaticSelectionID
+        let signature = node?.endpointSignature
+        let compatibility = node.map { (try? HarborMihomoCatalog.outbound(for: $0)) == nil } ?? false
+        let closeOld = switchMode == .immediate
+        do {
+            let state: HarborMihomoResidentSnapshot
+            if hasMihomoRuntime {
+                guard let existing = mihomoState, existing.ready, !existing.operationInProgress else {
+                    reportSwitchFailure(id, stage: "resident_readiness", message: "常驻代理尚未就绪，请稍后重试",
+                                        userInitiated: userInitiated)
+                    return
+                }
+                if node == nil {
+                    // Publish the current catalog before opening the native group.
+                    _ = try await synchronizeMihomoCatalog(requireAutomaticCandidates: true)
+                    guard transactionValid() else { return }
+                }
+                if activePolicy != policy || node == nil {
+                    let applied = try await client.updateMihomoRouting(policy: policy.resident)
+                    adoptMihomoState(applied)
+                    guard transactionValid() else { return }
+                }
+                if existing.selectedID == id && existing.selectedEndpointSignature != signature {
+                    detail = "当前节点配置已变化，请先切换其他节点或断开后重新连接"
+                    return
+                }
+                if let node, !compatibility, existing.selectedID != id,
+                   mihomoCatalogSignatures[id] != node.endpointSignature {
+                    _ = try await synchronizeMihomoCatalog()
+                }
+                guard transactionValid() else { return }
+                if !compatibility, mihomoState?.selectedID == id &&
+                    mihomoState?.selectedEndpointSignature == signature, let existing = mihomoState {
+                    state = existing
+                } else {
+                    let reply: HarborProxyAgentReply
+                    if compatibility, let node {
+                        reply = try await client.selectMihomoCompatibility(node: node, closeOld: closeOld, relayRoute: relayRoute)
+                    } else {
+                        reply = try await client.selectMihomo(id: id, closeOld: closeOld)
+                    }
+                    guard let actual = reply.snapshot?.mihomoResident else {
+                        throw HarborProxyAgentClient.Failure.invalidReply
+                    }
+                    // A newer click may have arrived while XPC was in flight.
+                    // Publish the actual runtime, not the obsolete requested ID.
+                    adoptMihomoState(actual)
+                    guard reply.selectionSuperseded != true, actual.ready,
+                          actual.selectedID == id,
+                          actual.selectedEndpointSignature == signature,
+                          actual.auxiliaryRouteID == relayRoute?.routeID else {
+                        throw HarborProxyAgentClient.Failure.invalidReply
+                    }
+                    state = actual
+                }
+            } else {
+                guard await prepareSystemProxyForActivation() != nil, transactionValid() else { return }
+                let port = configuredHTTPPort
+                // A dead previous listener can leave an owned macOS snapshot.
+                // Restore only Harbor's own settings before starting a new core.
+                if HarborSystemProxy.ownedHTTPPort == port,
+                   !portListening(port), !portListening(port + 1) {
+                    try await HarborSystemProxy.restore()
+                    refreshSystemProxyState(synchronizeOwnership: true)
+                }
+                guard transactionValid() else { return }
+                if compatibility && relayRoute == nil {
+                    throw HarborProxyError.invalid("当前兼容节点无法无损转换")
+                }
+                state = try await startMihomo(policy: policy, selectedID: id,
+                    auxiliaryNode: compatibility ? node : nil, relayRoute: relayRoute, transactionValid: transactionValid)
+            }
+            adoptMihomoState(state)
+            guard runningConfigMatches(id, path: nil), state.auxiliaryRouteID == relayRoute?.routeID else {
+                throw HarborProxyAgentClient.Failure.invalidReply
+            }
+            switch relayRoute {
+            case .native(let base): activeVPNGateBase = base
+            default: activeVPNGateBase = nil
+            }
+            proxyAudit("switch_committed", nodeID: id, note: "stage=resident_selection")
+            startLivenessMonitoring()
+            guard transactionValid() else { return }
+            if autoManageSystemProxy && !systemManaged {
+                await applySystemProxy(policy: policy)
+            }
+            guard transactionValid() else { return }
+            store.lastNativeSelection = node.flatMap { candidate in
+                guard relayRoute == nil, HarborMihomoCatalog.permitsAutomaticProbes(protocolName: candidate.protocolName)
+                else { return nil }
+                return SavedNativeSelection(nodeID: candidate.id, endpointSignature: candidate.endpointSignature)
+            }
+            persist()
+            scheduleMihomoHealth(interactive: userInitiated)
+        } catch {
+            // A timeout is not evidence that a mutation did not occur.
+            if let snapshot = try? await client.inspect(), let actual = snapshot.mihomoResident {
+                adoptMihomoState(actual)
+                startLivenessMonitoring()
+                if transactionValid() { scheduleMihomoHealth(interactive: false) }
+            } else if hasMihomoRuntime {
+                running = true
+                healthy = false
+                connectionPhase = .recovering
+                startLivenessMonitoring()
+            }
+            if transactionValid() {
+                if !running { connectionPhase = .failed }
+                reportSwitchFailure(id, stage: "resident_selection", message: "切换未确认 · " + error.localizedDescription,
+                                    userInitiated: userInitiated)
+            }
+        }
+    }
+
+    private func scheduleMihomoHealth(interactive: Bool) {
+        healthTask?.cancel()
+        activeHealthCancellation?.cancel()
+        guard let state = mihomoState, state.ready, state.selectedID != nil, let port = state.httpPort,
+              networkOnline, !shuttingDownConnection else { return }
+        let generation = connectionGeneration
+        checkingConnectivity = true
+        healthTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, self.connectionGeneration == generation else { return }
+            await self.finishMihomoHealth(port: port, generation: generation, interactive: interactive,
+                                          cancellation: HarborLatencyCancellation())
+        }
+    }
+
+    /// Test actual HTTP and SOCKS entry traffic, not merely a listener or a
+    /// Provider delay response. The verification host is forced through the selector.
+    private func finishMihomoHealth(port: Int, generation: UInt64, interactive: Bool,
+                                    cancellation: HarborLatencyCancellation) async {
+        guard generation == connectionGeneration, networkOnline, !shuttingDownConnection,
+              let id = mihomoState?.selectedID, runningConfigMatches(id, path: nil) else {
+            checkingConnectivity = false
+            return
+        }
+        activeHealthCancellation = cancellation
+        let epoch = connectionCoordinator.networkEpoch
+        defer {
+            if activeHealthCancellation === cancellation {
+                activeHealthCancellation = nil
+                if generation == connectionGeneration { checkingConnectivity = false }
+            }
+        }
+        let targets = [HarborNodeLatencyTester.openVPNVerificationURL, URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!]
+        async let http = gatewayAnyHTTPSProbe(port: port, socks: false, targets: targets, timeout: 5, cancellation: cancellation)
+        async let socks = gatewayAnyHTTPSProbe(port: port + 1, socks: true, targets: targets, timeout: 5, cancellation: cancellation)
+        let (httpOK, socksOK) = await (http, socks)
+        let importedWARP = activeNode.map { HarborWARPWireGuardProfile.isImportedNode($0) || HarborIndependentWARP.isBuiltIn($0) } == true
+        let warpReport = importedWARP && httpOK && socksOK && !Task.isCancelled && !cancellation.isCancelled
+            ? await HarborWARPConnectivity.check(httpPort: port) : nil
+        guard generation == connectionGeneration, epoch == connectionCoordinator.networkEpoch,
+              !Task.isCancelled, !cancellation.isCancelled, !shuttingDownConnection,
+              localPort == port, activeNodeID == id, networkOnline else { return }
+        lastActiveHealthCheckAt = .now
+        let ready = (try? await HarborProxyAgentClient.shared.inspect())?.mihomoResident
+        guard generation == connectionGeneration, epoch == connectionCoordinator.networkEpoch,
+              !Task.isCancelled, !cancellation.isCancelled, !shuttingDownConnection else { return }
+        if let ready { adoptMihomoState(ready) }
+        guard generation == connectionGeneration else { return }
+        let httpStatus = httpOK ? "HTTP 可达" : "HTTP 未通过"
+        let socksStatus = socksOK ? "SOCKS5 可达" : "SOCKS5 未通过"
+        residentConnectivitySummary = ready?.ready == true
+            ? "\(httpStatus) · \(socksStatus)" : "常驻代理状态未确认"
+        healthy = ready?.ready == true && runningConfigMatches(id, path: nil) && httpOK && socksOK
+            && (!importedWARP || warpReport?.verified == true)
+        if importedWARP {
+            warpExitIP = healthy ? warpReport?.exitIP : nil
+            mihomoObservedExitIP = warpExitIP
+        }
+        checkingConnectivity = false
+        if healthy {
+            gatewayHealthPolicy.recordHealthy()
+            lastSuccessfulHealthCheckAt = .now
+            connectionPhase = .connected
+            status = "已连接"
+            detail = importedWARP ? "WARP WireGuard 已验证 · HTTP \(port) / SOCKS5 \(port + 1)"
+                : "Mihomo 常驻 · HTTP \(port) / SOCKS5 \(port + 1)"
+            scheduleActiveExitClassification()
+        } else {
+            connectionPhase = .degraded
+            status = "节点已选中 · 连通性未通过"
+            detail = residentConnectivitySummary ?? "尚未确认代理出网"
+        }
+    }
+
+    private func reconcileMihomoLiveness() async {
+        let generation = connectionGeneration
+        let snapshot = try? await HarborProxyAgentClient.shared.inspect()
+        guard generation == connectionGeneration, !connectionTransition, !activationInProgress,
+              !shuttingDownConnection else { return }
+        if let state = snapshot?.mihomoResident {
+            let previousGeneration = connectionGeneration
+            adoptMihomoState(state)
+            if state.ready {
+                if connectionGeneration != previousGeneration { scheduleMihomoHealth(interactive: false) }
+                await applyPendingMihomoCatalog()
+            } else if let port = state.httpPort, state.recoveryError != nil {
+                await restoreFailedSystemProxy(port: port)
+            }
+        } else {
+            healthy = false
+            checkingConnectivity = false
+            connectionPhase = .recovering
+            status = "常驻服务状态未确认"
+            if let port = localPort, !portListening(port) || !portListening(port + 1) {
+                await restoreFailedSystemProxy(port: port)
+            }
+        }
+    }
+
+    private func stopMihomoCore() async -> Bool {
+        healthTask?.cancel()
+        activeHealthCancellation?.cancel()
+        do {
+            let snapshot = try await HarborProxyAgentClient.shared.inspect()
+            if let state = snapshot.mihomoResident {
+                guard let port = state.httpPort, !HarborSystemProxy.referencesListener(port) else {
+                    throw HarborProxyError.invalid("系统代理仍引用当前入口，保留内核")
+                }
+                try await HarborProxyAgentClient.shared.stopMihomo()
+            }
+            guard !FileManager.default.fileExists(atPath: HarborProxyAgentConstants.mihomoJournalURL.path) else {
+                throw HarborProxyError.invalid("常驻运行记录尚未释放")
+            }
+        } catch {
+            detail = "常驻核心停止未确认：" + error.localizedDescription
+            return false
+        }
+        connectionGeneration &+= 1
+        livenessTask?.cancel()
+        livenessTask = nil
+        healthTask = nil
+        mihomoState = nil
+        residentCatalogPending = false
+        residentConnectivitySummary = nil
+        automaticMemberID = nil
+        automaticCandidateCount = nil
+        mihomoObservedExitIP = nil
+        mihomoCatalogSignatures.removeAll()
+        mihomoCatalogRevision = nil
+        activePolicy = nil
+        localPort = nil
+        activeNodeID = nil
+        activeVPNGateBase = nil
+        running = false
+        healthy = false
+        checkingConnectivity = false
+        status = "已关闭"
+        HarborProxyAgentClient.shared.disconnect()
+        return true
     }
 
     private func adoptResidentProxy(_ snapshot: HarborProxyAgentSnapshot) -> Bool {
@@ -1267,11 +2072,14 @@ final class HarborProxyManager: ObservableObject {
             extra.refresh(snapshot)
             migrationGateway = extra
             if let route = other.route, route.primaryID != entry.route?.primaryID {
-                drainingBackend = residentBackend(route)
+                if let backend = residentBackend(route), !drainingBackends.contains(where: { $0.primary.id == backend.primary.id }) {
+                    drainingBackends.append(backend)
+                }
             }
         }
         gatewayBackend = entry.route.flatMap { residentBackend($0) }
         if entry.route != nil && gatewayBackend == nil { return false }
+        drainingBackends.removeAll { $0.primary.id == gatewayBackend?.primary.id }
         running = gatewayBackend != nil
         if let backend = gatewayBackend {
             let matches = nodes.contains { $0.id == backend.nodeID && $0.endpointSignature == backend.endpointSignature }
@@ -1333,6 +2141,10 @@ final class HarborProxyManager: ObservableObject {
     }
 
     func observedExit(for node: HarborProxyNode) -> HarborProxyIPLocation? {
+        if mihomoState != nil, node.id == activeNodeID {
+            guard healthy, let ip = mihomoObservedExitIP,
+                  nodeExitLocations[node.id]?.location.ip == ip else { return nil }
+        }
         guard let observation = nodeExitLocations[node.id],
               node.id != activeNodeID || observation.probeRouteID == currentVPNGateRouteID else { return nil }
         return observation.observedLocation(for: node, resolvedServerIP: entranceLocation(for: node)?.ip)
@@ -1379,6 +2191,10 @@ final class HarborProxyManager: ObservableObject {
         guard networkOnline, running, healthy, !shuttingDownConnection,
               let node = activeNode, let port = localPort else { return }
         let isWarp = HarborIndependentWARP.isBuiltIn(node)
+        if mihomoState != nil, mihomoObservedExitIP == nil {
+            observeActiveGatewayExit(node: node, port: port, backendID: nil)
+            return
+        }
         if !isWarp, let backend = gatewayBackend, backend.observedExitIP == nil {
             observeActiveGatewayExit(node: node, port: port, backendID: backend.primary.id)
             return
@@ -1427,8 +2243,9 @@ final class HarborProxyManager: ObservableObject {
 
     /// Ordinary connections become usable before optional IP services answer.
     /// Record their result only for the exact live route tested.
-    private func observeActiveGatewayExit(node: HarborProxyNode, port: Int, backendID: UUID) {
-        guard exitObservationTask == nil else { return }
+    private func observeActiveGatewayExit(node: HarborProxyNode, port: Int, backendID: UUID?) {
+        let residentPID = backendID == nil ? mihomoState?.pid : nil
+        guard exitObservationTask == nil, backendID != nil || residentPID != nil else { return }
         let cancellation = HarborLatencyCancellation()
         exitObservationCancellation = cancellation
         let generation = connectionGeneration
@@ -1445,14 +2262,20 @@ final class HarborProxyManager: ObservableObject {
                 !Task.isCancelled && !cancellation.isCancelled && !self.shuttingDownConnection
                     && self.healthy && self.connectionGeneration == generation
                     && self.connectionCoordinator.networkEpoch == epoch && self.localPort == port
-                    && self.activeNodeID == node.id && self.gatewayBackend?.primary.id == backendID
+                    && self.activeNodeID == node.id
+                    && (backendID.map { self.gatewayBackend?.primary.id == $0 } ??
+                        (self.mihomoState?.pid == residentPID && self.runningConfigMatches(node.id, path: nil)))
             }
             guard let ip = await self.gatewayObservedExit(socksPort: port + 1, cancellation: cancellation,
                                                           priority: .geoIP),
-                  isCurrent(),
-                  (try? await HarborProxyAgentClient.shared.call(.recordExit(port: port, backendID: backendID, ip: ip))) != nil,
                   isCurrent() else { return }
-            self.gatewayBackend?.observedExitIP = ip
+            if let backendID {
+                guard (try? await HarborProxyAgentClient.shared.call(.recordExit(port: port, backendID: backendID, ip: ip))) != nil,
+                      isCurrent() else { return }
+                self.gatewayBackend?.observedExitIP = ip
+            } else {
+                self.mihomoObservedExitIP = ip
+            }
             let existing = self.nodeExitLocations[node.id]?.location
             let measured = existing.flatMap { $0.ip == ip ? $0 : nil }
                 ?? HarborProxyIPLocation(ip: ip, countryCode: "ZZ")
@@ -1554,19 +2377,30 @@ final class HarborProxyManager: ObservableObject {
         nodeExitNetworkEvidence = nodeExitNetworkEvidence.filter { validNodeIDs.contains($0.key) }
         store.nodeExitNetworkEvidence = nodeExitNetworkEvidence
         store.probeResults = probeResults
+        store.downloadResults = downloadResults.filter { validNodeIDs.contains($0.key) }
         store.subscriptions = subscriptions
-        store.selectedID = selectedID
+        store.selectedID = nil
         store.vpnGateUnderlayNodeID = vpnGateUnderlayNodeID
-        store.routingRules = routingRules
+        store.vpnGateConnectionPreference = vpnGateConnectionPreference
+        store.vpnGateFetchThroughCurrentProxy = nil
+        store.ordinaryProbeURL = ordinaryProbeTarget.absoluteString
+        store.routingRules = routingMode == .rules
+        store.routingMode = routingMode
         store.forcedProxyDomains = forcedProxyDomains
+        store.directProxyDomains = directProxyDomains
         store.httpListenPort = configuredHTTPPort
         store.autoManageSystemProxy = autoManageSystemProxy
-        store.resumeConnectionOnLaunch = resumeConnectionOnLaunch
-        fallbackPolicy.authorizedEndpoints = fallbackPolicy.authorizedEndpoints.filter { id, signature in
-            nodes.contains { $0.id == id && $0.endpointSignature == signature }
-        }
-        store.fallbackPolicy = fallbackPolicy
+        store.resumeConnectionOnLaunch = false
+        store.resumeNativeSelectionOnLaunch = resumeNativeSelectionOnLaunch
+        store.connectionIntentActive = false
+        store.keepProxyOnGUIQuit = false
+        store.switchMode = switchMode
+        store.automaticScope = automaticScope
         store.subscriptionUpdatedAt = subscriptionUpdatedAt
+        store.subscriptionAutoRefresh = subscriptionAutoRefresh
+        store.scheduledLatencyEnabled = scheduledLatencyEnabled
+        store.latencyAfterSubscriptionRefresh = latencyAfterSubscriptionRefresh
+        store.probeLimits = probeLimits
         store.probeNetworkChangedAt = probeNetworkChangedAt
         persistenceGeneration += 1
         pendingSave = (store, persistenceGeneration)
@@ -1590,31 +2424,75 @@ final class HarborProxyManager: ObservableObject {
         persist()
     }
 
-    func setAutomaticFallback(_ enabled: Bool) {
+    func setSwitchMode(_ mode: HarborProxySwitchMode) {
         guard configurationLoaded else { return }
-        fallbackPolicy.enabled = enabled
+        switchMode = mode
         persist()
     }
 
-    func isAuthorizedFallback(_ node: HarborProxyNode) -> Bool {
-        fallbackPolicy.authorizedEndpoints[node.id] == node.endpointSignature
+    func setResumeNativeSelectionOnLaunch(_ enabled: Bool) {
+        guard configurationLoaded else { return }
+        resumeNativeSelectionOnLaunch = enabled
+        persist()
     }
 
-    func toggleFallbackAuthorization(_ node: HarborProxyNode) {
-        guard configurationLoaded, nodes.contains(where: { $0.id == node.id && $0.endpointSignature == node.endpointSignature }) else { return }
-        if isAuthorizedFallback(node) {
-            fallbackPolicy.authorizedEndpoints.removeValue(forKey: node.id)
-        } else {
-            fallbackPolicy.authorizedEndpoints[node.id] = node.endpointSignature
+    var canChangeLoginService: Bool {
+        !running && !busy && !bootstrapping && !activationInProgress && !connectionTransition
+            && !shuttingDownConnection && !loginServiceChanging && !latencyTesting
+            && !runtimeSupervisor.hasEngines && !hasMihomoRuntime && !HarborSystemProxy.hasBackup
+    }
+
+    func refreshLoginServiceStatus() {
+        loginServiceDescription = HarborProxyAgentClient.shared.loginServiceDescription
+        loginServiceEnabled = HarborProxyAgentClient.shared.isLoginServiceEnabled
+        guiLoginEnabled = SMAppService.mainApp.status == .enabled
+    }
+
+    func configureLoginService(_ enabled: Bool) async {
+        guard canChangeLoginService else {
+            detail = "请先正常断开代理并恢复系统代理，再修改后台服务授权"
+            return
         }
-        persist()
+        loginServiceChanging = true
+        connectionTransition = true
+        defer {
+            connectionTransition = false
+            loginServiceChanging = false
+            refreshLoginServiceStatus()
+        }
+        do {
+            try await HarborProxyAgentClient.shared.setLoginServiceEnabled(enabled)
+            detail = enabled ? "后台服务已授权" : "后台服务已取消授权"
+            if enabled && !bootstrapped {
+                Task { [weak self] in await self?.bootstrap() }
+            }
+        } catch {
+            detail = "后台服务设置未完成：" + error.localizedDescription
+        }
     }
 
-    func setResumeConnectionOnLaunch(_ enabled: Bool) {
-        guard configurationLoaded else { return }
-        resumeConnectionOnLaunch = enabled
-        persist()
+    func openLoginItemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
+
+    func configureGUILogin(_ enabled: Bool) async {
+        guard !loginServiceChanging else { return }
+        loginServiceChanging = true
+        defer {
+            loginServiceChanging = false
+            refreshLoginServiceStatus()
+        }
+        do {
+            if enabled {
+                if SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
+            } else if SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval {
+                try await SMAppService.mainApp.unregister()
+            }
+        } catch {
+            detail = "主界面登录启动设置未完成：" + error.localizedDescription
+        }
+    }
+
 
     func flushConfigurationBeforeQuit() async {
         // Saving can be waiting on Keychain. Give disk writes a short window
@@ -1646,24 +2524,14 @@ final class HarborProxyManager: ObservableObject {
             detail = "监听端口已设为 HTTP \(port) / SOCKS5 \(port + 1)，下次连接生效"
             return
         }
-        switchingNodeID = activeNodeID
-        defer { if !activationInProgress { switchingNodeID = nil } }
-        await activateOne(activeNodeID, restart: true, userInitiated: false, replacementPort: port)
-        guard localPort == port, configuredHTTPPort == port, healthy else {
-            throw HarborProxyError.invalid("端口切换失败：" + detail)
-        }
-        detail = "端口切换成功：HTTP \(port) / SOCKS5 \(port + 1)"
+        _ = activeNodeID
+        throw HarborProxyError.invalid("请先安全停止代理，再修改固定监听端口")
     }
 
-    func updateForcedProxyDomains(_ domains: [String]) throws {
-        // Tests keep a snapshot of the routing rules, so editing the next
-        // connection's rules is safe even while a probe batch is winding down.
-        guard configurationLoaded, !busy else {
-            throw HarborProxyError.invalid("代理正在执行其他操作，请稍后修改规则")
-        }
-        forcedProxyDomains = try HarborProxyDomainRules.normalized(domains)
-        persist()
-        detail = running ? "站点规则已保存；重新连接当前节点后生效" : "站点规则已保存，下次连接生效"
+    func updateDomainRules(forced: [String], direct: [String]) async throws {
+        let nextForced = try HarborProxyDomainRules.normalized(forced)
+        let nextDirect = try HarborProxyDomainRules.normalized(direct)
+        try await applyRouting(forced: nextForced, direct: nextDirect)
     }
 
     /// Read legacy v2rayN profiles without replacing the packaged engine.
@@ -1727,6 +2595,7 @@ final class HarborProxyManager: ObservableObject {
         do { try validateCatalogSize(nodes: nodes.count + additions.count, subscriptions: subscriptions.count) }
         catch { detail = error.localizedDescription; return false }
         nodes += additions
+        markMihomoCatalogPending()
         if selectedID == nil { selectedID = additions[0].id }
         scheduleGeoIPRefresh()
         persist()
@@ -1746,6 +2615,7 @@ final class HarborProxyManager: ObservableObject {
             let subscription = try HarborProxySubscription(name: name, url: url)
                 .updated(name: name, url: url)
             subscriptions.append(subscription)
+            scheduleSubscriptionRefresh()
             persist()
             detail = "已添加订阅「\(subscription.name)」"
             return true
@@ -1757,10 +2627,10 @@ final class HarborProxyManager: ObservableObject {
 
     /// Rename-only saves immediately. A changed HTTPS address is fetched and
     /// validated before committing either the URL or its new node collection.
-    /// On failure the previous subscription, nodes and active Xray stay intact.
+    /// Commit the URL and its nodes together after successful validation.
     @discardableResult
     func updateSubscription(_ id: String, name: String, url: String) async -> Bool {
-        guard configurationLoaded, !busy, !latencyTesting, !connectionTransition, !shuttingDownConnection else {
+        guard canRefreshSubscription else {
             detail = "请等待当前代理操作结束后编辑订阅"
             return false
         }
@@ -1769,8 +2639,9 @@ final class HarborProxyManager: ObservableObject {
             return false
         }
         do {
-            let updated = try subscriptions[index].updated(name: name, url: url)
-            guard updated.url != subscriptions[index].url else {
+            let original = subscriptions[index]
+            var updated = try original.updated(name: name, url: url)
+            guard updated.url != original.url else {
                 subscriptions[index] = updated
                 persist()
                 detail = "订阅「\(updated.name)」名称已保存，节点无需更新"
@@ -1779,31 +2650,34 @@ final class HarborProxyManager: ObservableObject {
             guard let sourceURL = URL(string: updated.url) else {
                 throw HarborProxyError.invalid("订阅地址无效")
             }
-            busy = true
+            refreshingSubscriptionID = id
+            defer { finishSubscriptionRefresh() }
             detail = "正在获取新订阅并校验节点…"
             do {
                 let incoming = try await downloadSubscriptionNodes(from: sourceURL, id: id)
                 try Task.checkCancellation()
-                guard !shuttingDownConnection, let current = subscriptions.firstIndex(where: { $0.id == id })
+                guard !shuttingDownConnection, let current = subscriptions.firstIndex(where: { $0.id == id && $0.url == original.url })
                 else { throw CancellationError() }
                 let update = try applySubscriptionNodes(incoming.nodes, id: id)
+                rememberVPNGateFeed(incoming.vpnGateReceipt, for: id)
+                subscriptionRetryAfter.removeValue(forKey: id)
+                updated.usage = incoming.usage
                 subscriptions[current] = updated
                 refreshAutomaticNames(for: id)
                 let refreshed = nodes.filter { $0.subscriptionID == id }
                 let testCount = refreshed.filter { probeResults[$0.id]?.realTested != true }.count
                 scheduleGeoIPRefresh()
                 persist()
-                busy = false
-                // Import and refresh never start an unrequested batch probe.
-                // New or changed nodes are shown as 未测速 until the user tests.
                 detail = "订阅「\(updated.name)」已保存并更新 \(update.count) 个节点；待测速 \(testCount) 个"
                     + update.duplicateSummary + incoming.rejectedSummary +
                     (update.retainedActive
                         ? "；原连接保持运行，请手动选择新节点"
                         : "；不会自动切换当前连接")
+                enqueueSubscriptionLatency(update.probeIDs)
+                await synchronizeAfterSubscriptionRefresh()
                 return true
             } catch {
-                busy = false
+                subscriptionRetryAfter[id] = .now.addingTimeInterval(900)
                 detail = "新链接更新失败，原链接和节点均已保留：" + error.localizedDescription
                 return false
             }
@@ -1842,8 +2716,8 @@ final class HarborProxyManager: ObservableObject {
             : "已恢复自动名称「\(nodes[index].displayName)」"
     }
     @discardableResult
-    func removeSubscription(_ id: String) -> Bool {
-        guard configurationLoaded, !busy, !latencyTesting, !connectionTransition, !shuttingDownConnection else {
+    func removeSubscription(_ id: String) async -> Bool {
+        guard canRefreshSubscription else {
             detail = "请等待当前操作结束后再删除订阅"
             return false
         }
@@ -1853,9 +2727,19 @@ final class HarborProxyManager: ObservableObject {
             detail = "正在使用此订阅节点，请先清理代理再删除订阅"
             return false
         }
-        subscriptions.removeAll { $0.id == id }
         let removedIDs = Set(matching.map(\.id))
+        if mihomoState?.routingPolicy?.automaticEnabled == true {
+            do {
+                _ = try await synchronizeMihomoCatalog(excluding: removedIDs)
+            } catch {
+                detail = "当前自动组选点目录未确认更新，订阅保留"
+                return false
+            }
+        }
+        subscriptions.removeAll { $0.id == id }
+        pendingSubscriptionProbeIDs.subtract(removedIDs)
         nodes.removeAll { removedIDs.contains($0.id) }
+        markMihomoCatalogPending()
         scheduleGeoIPRefresh()
         for nodeID in removedIDs {
             probeResults.removeValue(forKey: nodeID)
@@ -1865,6 +2749,9 @@ final class HarborProxyManager: ObservableObject {
             exitGeoPendingIDs.remove(nodeID)
         }
         subscriptionUpdatedAt.removeValue(forKey: id)
+        subscriptionRetryAfter.removeValue(forKey: id)
+        rememberVPNGateFeed(nil, for: id)
+        scheduleSubscriptionRefresh()
         if let selectedID, removedIDs.contains(selectedID) {
             self.selectedID = nodes.first?.id
         }
@@ -1873,35 +2760,206 @@ final class HarborProxyManager: ObservableObject {
         return true
     }
 
-    func refreshSubscription(_ id: String) async {
-        guard configurationLoaded, !busy, !latencyTesting, !connectionTransition, !shuttingDownConnection,
+    @discardableResult
+    private func refreshSubscription(_ id: String, vpnGatePath: VPNGatePath? = nil) async -> Bool {
+        guard canRefreshSubscription,
               let subscription = subscriptions.first(where: { $0.id == id }),
-              let url = URL(string: subscription.url) else { return }
-        busy = true
-        defer { busy = false }
+              let url = URL(string: subscription.url) else { return false }
+        refreshingSubscriptionID = id
+        defer { finishSubscriptionRefresh() }
         detail = "正在下载订阅「\(subscription.name)」"
         do {
-            let incoming = try await downloadSubscriptionNodes(from: url, id: id)
+            let incoming = try await downloadSubscriptionNodes(from: url, id: id, vpnGatePath: vpnGatePath)
             try Task.checkCancellation()
-            guard !shuttingDownConnection else { throw CancellationError() }
+            guard !shuttingDownConnection,
+                  let index = subscriptions.firstIndex(where: { $0.id == id && $0.url == subscription.url })
+            else { throw CancellationError() }
+            if incoming.reusedVPNGateList {
+                subscriptionRetryAfter.removeValue(forKey: id)
+                subscriptionUpdatedAt[id] = .now
+                rememberVPNGateFeed(incoming.vpnGateReceipt, for: id)
+                persist()
+                detail = "VPN Gate 名单未变化，已保留 \(incoming.nodes.count) 个节点"
+                return true
+            }
             let update = try applySubscriptionNodes(incoming.nodes, id: id)
+            rememberVPNGateFeed(incoming.vpnGateReceipt, for: id)
+            subscriptionRetryAfter.removeValue(forKey: id)
+            subscriptions[index].usage = incoming.usage
             refreshAutomaticNames(for: id)
             let testCount = nodes.filter {
                 $0.subscriptionID == id && probeResults[$0.id]?.realTested != true
             }.count
             scheduleGeoIPRefresh()
             persist()
-            // Don't silently test the full subscription after refresh.
             detail = "订阅更新完成：\(update.count) 个节点；待测速 \(testCount) 个"
                 + update.duplicateSummary + incoming.rejectedSummary +
                 (update.retainedActive ? "；原连接仍在运行，请手动选择最新节点" : "")
+            enqueueSubscriptionLatency(update.probeIDs)
+            await synchronizeAfterSubscriptionRefresh()
+            return true
         } catch {
+            if !(error is CancellationError) { subscriptionRetryAfter[id] = .now.addingTimeInterval(900) }
             detail = "订阅「\(subscription.name)」更新失败，已保留原节点：" + error.localizedDescription
+            return false
         }
     }
 
-    /// Refresh publisher-provided feeds on opening the proxy workspace, never
-    /// switching the active node or silently testing an unlimited feed.
+    private func synchronizeAfterSubscriptionRefresh() async {
+        await applyPendingMihomoCatalog()
+    }
+
+    private func finishSubscriptionRefresh() {
+        refreshingSubscriptionID = nil
+        scheduleSubscriptionRefresh()
+        scheduleAutomaticLatency()
+    }
+
+    func setSubscriptionAutoRefresh(_ enabled: Bool) {
+        guard configurationLoaded else { return }
+        subscriptionAutoRefresh = enabled
+        persist()
+        scheduleSubscriptionRefresh()
+    }
+
+    func setScheduledLatency(_ enabled: Bool) {
+        guard configurationLoaded, scheduledLatencyEnabled != enabled else { return }
+        scheduledLatencyEnabled = enabled
+        if enabled { store.lastScheduledLatencyAt = .now }
+        else if automaticLatencyRunning, automaticLatencyTrigger == .schedule { cancelLatencyTests() }
+        persist()
+        scheduleAutomaticLatency()
+    }
+
+    func setLatencyAfterSubscriptionRefresh(_ enabled: Bool) {
+        guard configurationLoaded, latencyAfterSubscriptionRefresh != enabled else { return }
+        latencyAfterSubscriptionRefresh = enabled
+        if !enabled {
+            pendingSubscriptionProbeIDs.removeAll()
+            if automaticLatencyRunning, automaticLatencyTrigger == .subscription { cancelLatencyTests() }
+        }
+        persist()
+        scheduleAutomaticLatency()
+    }
+
+    private func enqueueSubscriptionLatency(_ ids: Set<String>) {
+        if latencyAfterSubscriptionRefresh { pendingSubscriptionProbeIDs.formUnion(ids) }
+    }
+
+    private func scheduleAutomaticLatency(backoff: TimeInterval = 2) {
+        automaticLatencyTimer?.cancel()
+        automaticLatencyTimer = nil
+        guard bootstrapped, configurationLoaded, !quittingApplication, !shuttingDownConnection, automaticLatencyTrigger == nil,
+              scheduledLatencyEnabled || !pendingSubscriptionProbeIDs.isEmpty else { return }
+
+        let last = store.lastScheduledLatencyAt ?? latencySchedulingStartedAt
+        let due = last.addingTimeInterval(Self.scheduledLatencyInterval)
+        let wait = pendingSubscriptionProbeIDs.isEmpty ? max(backoff, due.timeIntervalSinceNow) : backoff
+        automaticLatencyTimer = Task(priority: .utility) { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            automaticLatencyTimer = nil
+            await runAutomaticLatency(scheduledDue: due)
+        }
+    }
+
+    private func runAutomaticLatency(scheduledDue: Date) async {
+        guard !shuttingDownConnection else { return }
+        guard canRefreshSubscription, networkOnline, !activationInProgress, !latencyTesting,
+              !exitGeoUpdating else {
+            scheduleAutomaticLatency(backoff: 60)
+            return
+        }
+        let trigger: AutomaticLatencyTrigger
+        if !pendingSubscriptionProbeIDs.isEmpty, latencyAfterSubscriptionRefresh {
+            trigger = .subscription
+        } else if scheduledLatencyEnabled, scheduledDue <= .now {
+            trigger = .schedule
+        } else {
+            scheduleAutomaticLatency()
+            return
+        }
+        automaticLatencyTrigger = trigger
+        defer {
+            automaticLatencyTrigger = nil
+            scheduleAutomaticLatency(backoff: 60)
+        }
+        let source = nodes
+        let pending = pendingSubscriptionProbeIDs
+        let previous = probeResults
+        let (eligibleIDs, plannedIDs) = await Task.detached(priority: .utility) {
+            var candidates = source.filter { node in
+                HarborMihomoCatalog.permitsAutomaticProbes(protocolName: node.protocolName) &&
+                    (trigger == .schedule || pending.contains(node.id))
+            }
+            if trigger == .schedule {
+                candidates.sort {
+                    let lhs = previous[$0.id]?.effectiveRealCheckedAt ?? .distantPast
+                    let rhs = previous[$1.id]?.effectiveRealCheckedAt ?? .distantPast
+                    return lhs == rhs ? $0.id < $1.id : lhs < rhs
+                }
+            }
+            let eligible = Set(candidates.map(\.id))
+            let batch = Array(candidates.lazy.filter { (try? HarborMihomoCatalog.outbound(for: $0)) != nil }
+                .prefix(40).map(\.id))
+            return (eligible, batch)
+        }.value
+        guard canRefreshSubscription, networkOnline, !activationInProgress, !latencyTesting,
+              !exitGeoUpdating else { return }
+        let ids: [String]
+        switch trigger {
+        case .schedule:
+            let last = store.lastScheduledLatencyAt ?? latencySchedulingStartedAt
+            guard scheduledLatencyEnabled, last.addingTimeInterval(Self.scheduledLatencyInterval) <= .now else { return }
+            store.lastScheduledLatencyAt = .now
+            persist()
+            ids = plannedIDs
+        case .subscription:
+            guard latencyAfterSubscriptionRefresh else { return }
+            pendingSubscriptionProbeIDs.subtract(pending.subtracting(eligibleIDs))
+            ids = plannedIDs.filter { pendingSubscriptionProbeIDs.contains($0) }
+            pendingSubscriptionProbeIDs.subtract(plannedIDs.isEmpty ? eligibleIDs : Set(ids))
+        }
+        guard !ids.isEmpty else { return }
+        await HarborProbeScope.$priority.withValue(.screening) {
+            await testLatency(ids, nativeOnly: true)
+        }
+    }
+
+    func setProbeLimit(_ field: WritableKeyPath<HarborProxyProbeLimits, Int>, value: Int) {
+        guard configurationLoaded else { return }
+        var updated = probeLimits
+        updated[keyPath: field] = value
+        probeLimits = updated.bounded()
+        persist()
+    }
+
+    private func scheduleSubscriptionRefresh() {
+        subscriptionRefreshTimer?.cancel()
+        subscriptionRefreshTimer = nil
+        guard bootstrapped, configurationLoaded, subscriptionAutoRefresh, !quittingApplication, !shuttingDownConnection,
+              refreshingSubscriptionID == nil else { return }
+        let candidates = subscriptions.compactMap { subscription -> (id: String, due: Date)? in
+            guard HarborProxyCommunitySource.matching(subscription.url) == nil else { return nil }
+            let lastUpdate = subscriptionUpdatedAt[subscription.id] ?? subscriptionSchedulingStartedAt
+            let due = max(lastUpdate.addingTimeInterval(86_400), subscriptionRetryAfter[subscription.id] ?? .distantPast)
+            return (subscription.id, due)
+        }
+        guard let next = candidates.min(by: { $0.due < $1.due }) else { return }
+        // Refresh only due subscriptions. A startup or another active task
+        // does not trigger a sweep or cause a tight retry loop.
+        let wait = max(60, next.due.timeIntervalSinceNow)
+        subscriptionRefreshTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(wait)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            subscriptionRefreshTimer = nil
+            let refresh = canRefreshSubscription && subscriptionAutoRefresh && next.due <= .now
+            if refresh { await refreshSubscription(next.id) }
+            else { scheduleSubscriptionRefresh() }
+        }
+    }
+
+    /// Refresh VPN Gate publisher metadata on opening the proxy workspace.
     func refreshCommunitySourcesIfNeeded() async {
         while bootstrapping && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(100))
@@ -1912,100 +2970,81 @@ final class HarborProxyManager: ObservableObject {
             if let updated = subscriptionUpdatedAt[subscription.id],
                Date.now.timeIntervalSince(updated) < 6 * 60 * 60 { continue }
             guard !busy, !latencyTesting else { return }
-            // Refresh feed metadata only. Never start a 24-node VPN Gate probe
-            // merely because the user opened the network proxy workspace.
             await refreshSubscription(subscription.id)
         }
     }
 
-    func refreshCommunitySubscription(_ id: String) async {
-        guard !busy, !latencyTesting else { return }
-        guard let subscription = subscriptions.first(where: { $0.id == id }),
-              let source = HarborProxyCommunitySource.matching(subscription.url) else {
-            await refreshSubscription(id)
-            return
-        }
-        let previousUpdate = subscriptionUpdatedAt[id]
-        await refreshSubscription(id)
-        guard (source == .residential || source == .vpnGate), !busy, !latencyTesting,
-              subscriptionUpdatedAt[id] != previousUpdate else { return }
-        let hasCore = availableCores()
-        let eligible = nodes.filter { $0.subscriptionID == id && hasCore($0) }
-        let candidates = source == .vpnGate
-            ? HarborVPNGateProbePolicy.select(
-                nodes: eligible, evidence: nodeNetworkEvidence,
-                results: probeResults, limit: 24,
-                probeRouteID: vpnGateProbeRouteID,
-                acceptedSuccessfulIDs: Set(eligible.compactMap { node in
-                    probeResults[node.id].map { isUsable($0, for: node) } == true ? node.id : nil
-                }))
-            : Array(eligible.prefix(20))
-        guard !candidates.isEmpty else { return }
-        await testRealLatency(candidates.map(\.id))
-        refreshExitLocations(for: candidates.compactMap { node in
-            probeResults[node.id].map { isUsable($0, for: node) } == true ? node.id : nil
-        })
+    enum SubscriptionRefreshFeedback {
+        case updated
+        case filtered(Int)
+        case failed
+        case cancelled
     }
 
-    /// One visible action can rebuild the public candidate pool. It never
-    /// activates a node or changes macOS proxy settings.
-    func rescanResidentialPool() async {
-        guard !busy, !latencyTesting else { return }
-        if !subscriptions.contains(where: {
-            HarborProxyCommunitySource.matching($0.url) == .vpnGate
-        }) {
-            _ = addSubscription(name: HarborProxyCommunitySource.vpnGate.name,
-                                url: HarborProxyCommunitySource.vpnGate.url)
+    func vpnGateCandidates(in subscriptionID: String) -> [HarborProxyNode] {
+        let now = Date.now
+        return nodes.filter { node in
+            node.subscriptionID == subscriptionID &&
+                HarborVPNGateProbePolicy.candidateKind(for: node, evidence: nodeNetworkEvidence[node.host], now: now) != nil
         }
-        let sources = subscriptions.filter {
-            HarborProxyCommunitySource.matching($0.url) == .vpnGate
+    }
+
+    @discardableResult
+    func refreshCommunitySubscription(_ id: String) async -> SubscriptionRefreshFeedback {
+        guard canRefreshSubscription, let subscription = subscriptions.first(where: { $0.id == id }) else { return .failed }
+        let source = HarborProxyCommunitySource.matching(subscription.url)
+        let path = source == .vpnGate ? preferredVPNGatePath : nil
+        if source == .vpnGate && path == nil {
+            detail = vpnGatePathUnavailable
+            return .failed
         }
-        guard !sources.isEmpty else {
-            detail = "暂时无法添加公开候选来源"
-            return
+        let epoch = connectionCoordinator.networkEpoch
+        guard await refreshSubscription(id, vpnGatePath: path) else {
+            return Task.isCancelled || shuttingDownConnection || epoch != connectionCoordinator.networkEpoch ? .cancelled : .failed
         }
-        var failedSources = 0
-        var lastSourceFailure: String?
-        var lastSourceResult: String?
-        for subscription in sources {
-            guard !Task.isCancelled else { return }
-            let previousUpdate = subscriptionUpdatedAt[subscription.id]
-            await refreshCommunitySubscription(subscription.id)
-            if subscriptionUpdatedAt[subscription.id] == previousUpdate {
-                failedSources += 1
-                lastSourceFailure = detail
-            } else {
-                lastSourceResult = detail
-            }
+        guard !Task.isCancelled, !shuttingDownConnection,
+              epoch == connectionCoordinator.networkEpoch else { return .cancelled }
+        if source == .vpnGate {
+            let addresses = Set(vpnGateCandidates(in: id).map { "\($0.host):\($0.port)" })
+            proxyAudit("vpngate_list_filtered", note: "addresses=\(addresses.count)")
+            return .filtered(addresses.count)
         }
-        if failedSources == sources.count {
-            detail = "筛选未完成：" + (lastSourceFailure ?? "独立通道或节点来源暂时不可用") + "；已保留旧列表"
-            return
+        // Preserve explicit refresh behavior of the existing residential feed.
+        if source == .residential, !busy, !latencyTesting, !connectionTransition {
+            let candidates = Array(nodes.lazy.filter { $0.subscriptionID == id }
+                .filter(availableCores()).prefix(20))
+            if !candidates.isEmpty { await testRealLatency(candidates.map(\.id)) }
+            guard !Task.isCancelled, !shuttingDownConnection,
+                  epoch == connectionCoordinator.networkEpoch else { return .cancelled }
+            refreshExitLocations(for: candidates.compactMap { node in
+                guard let result = probeResults[node.id], isUsable(result, for: node) else { return nil }
+                return node.id
+            })
         }
-        let gateIDs = Set(subscriptions.filter {
-            HarborProxyCommunitySource.matching($0.url) == .vpnGate
-        }.map(\.id))
-        let gateNodes = nodes.filter { gateIDs.contains($0.subscriptionID) }
-        let home = gateNodes.filter { networkEvidence(for: $0)?.kind == .residential }
-        let usableHome = home.filter { node in
-            probeResults[node.id].map { isUsable($0, for: node) } == true
-        }.count
-        detail = "已加载 \(gateNodes.count) 个志愿候选，\(home.count) 个家宽入口，\(usableHome) 个家宽入口测速通过" +
-            (lastSourceResult.map { "；\($0)" } ?? "") +
-            (failedSources > 0 ? "；\(failedSources) 个来源获取失败，旧列表已保留" : "")
+        return .updated
     }
 
     /// Both refresh and changed-URL edits use the same validation and parsing.
     private struct DownloadedSubscription: Sendable {
         let nodes: [HarborProxyNode]
         let rejected: Int
+        var usage: HarborProxySubscriptionUsage?
+        var vpnGateReceipt: VPNGateFeedReceipt? = nil
+        var reusedVPNGateList = false
 
         var rejectedSummary: String {
             rejected == 0 ? "" : "；已跳过 \(rejected) 条无效、不支持或超出上限的配置"
         }
     }
 
-    private func downloadSubscriptionNodes(from url: URL, id: String) async throws -> DownloadedSubscription {
+    private func downloadSubscriptionNodes(from url: URL, id: String,
+                                           vpnGatePath: VPNGatePath? = nil) async throws -> DownloadedSubscription {
+        if HarborProxyCommunitySource.matching(url.absoluteString) == .vpnGate {
+            guard let path = vpnGatePath ?? preferredVPNGatePath else {
+                throw HarborProxyError.invalid(vpnGatePathUnavailable)
+            }
+            return try await downloadVPNGateNodes(from: url, id: id, using: path)
+        }
         do {
             return try await downloadSubscriptionNodesOnce(from: url, id: id)
         } catch {
@@ -2023,16 +3062,13 @@ final class HarborProxyManager: ObservableObject {
     }
 
     private func downloadSubscriptionNodesOnce(from url: URL, id: String) async throws -> DownloadedSubscription {
-        if HarborProxyCommunitySource.matching(url.absoluteString) == .vpnGate {
-            return DownloadedSubscription(nodes: try await downloadVPNGateNodes(from: url, id: id), rejected: 0)
-        }
         var request = URLRequest(url: url)
         request.timeoutInterval = url.host == "api.github.com" ? 8 : 20
         if url.host == "api.github.com" { request.setValue("CodexHarbor", forHTTPHeaderField: "User-Agent") }
         let activeProxyPort = running && healthy ? localPort : nil
         let configuration = HarborProxyHTTP.configuration(httpPort: activeProxyPort)
-        let text = try await fetchSubscriptionText(request, configuration: configuration)
-        let parsed = await Task.detached(priority: .utility) { HarborProxyLinks.parseReport(text) }.value
+        let feed = try await fetchSubscriptionText(request, configuration: configuration)
+        let parsed = await Task.detached(priority: .utility) { HarborProxyLinks.parseReport(feed.text) }.value
         guard !parsed.nodes.isEmpty else {
             throw HarborProxyError.invalid("订阅没有可识别的节点，已拒绝清空旧列表")
         }
@@ -2040,13 +3076,13 @@ final class HarborProxyManager: ObservableObject {
             var node = original
             node.subscriptionID = id
             return node
-        }, rejected: parsed.rejected)
+        }, rejected: parsed.rejected, usage: feed.usage)
     }
 
     private func fetchSubscriptionText(
         _ request: URLRequest, configuration: URLSessionConfiguration,
         cancellation: HarborLatencyCancellation? = nil
-    ) async throws -> String {
+    ) async throws -> (text: String, usage: HarborProxySubscriptionUsage?) {
         guard let lease = await HarborProbeBudget.requests.acquire(cancellation) else { throw CancellationError() }
         let load = Task {
             try await HarborProxyHTTPBody.data(
@@ -2063,88 +3099,86 @@ final class HarborProxyManager: ObservableObject {
             load.cancel()
         }
         await HarborProbeBudget.requests.release(lease)
-        let (data, _) = try response.get()
+        let (data, headers) = try response.get()
         let text = request.url?.host == "api.github.com"
             ? HarborProxyCommunitySource.decodedAPIContents(data)
             : String(data: data, encoding: .utf8)
         guard let text else { throw HarborProxyError.invalid("订阅内容无法解码") }
-        return text
+        return (text, HarborProxySubscriptionUsage.parse(headers.value(forHTTPHeaderField: "Subscription-Userinfo")))
     }
 
-    private func downloadVPNGateNodes(from url: URL, id: String) async throws -> [HarborProxyNode] {
+    private func rememberVPNGateFeed(_ receipt: VPNGateFeedReceipt?, for id: String) {
+        var receipts = store.vpnGateFeeds ?? [:]
+        receipts[id] = receipt
+        store.vpnGateFeeds = receipts.isEmpty ? nil : receipts
+    }
+
+    private func downloadVPNGateNodes(from url: URL, id: String, using path: VPNGatePath) async throws -> DownloadedSubscription {
+        let cached = nodes.filter { $0.subscriptionID == id }
+        let previous = store.vpnGateFeeds?[id]
+        let cacheMatchesParser = previous?.parserVersion == VPNGateFeedReceipt.currentParserVersion
+        if let previous, !cached.isEmpty, previous.url == url, previous.pathID == path.id,
+           cacheMatchesParser, previous.checkedAt >= probeNetworkChangedAt,
+           (0..<30).contains(Date.now.timeIntervalSince(previous.checkedAt)) {
+            return .init(nodes: cached, rejected: 0, usage: nil,
+                         vpnGateReceipt: previous, reusedVPNGateList: true)
+        }
         let cancellation = HarborLatencyCancellation()
         vpnGateDownloadCancellation = cancellation
         defer { vpnGateDownloadCancellation = nil }
         var request = URLRequest(url: url)
-        request.timeoutInterval = 20
-
-        func fetch(httpPort: Int?) async throws -> [HarborProxyNode] {
-            let text = try await fetchSubscriptionText(
-                request, configuration: HarborProxyHTTP.configuration(httpPort: httpPort),
-                cancellation: cancellation)
-            let nodes = await Task.detached(priority: .utility) {
-                HarborVPNGate.parse(text, subscriptionID: id)
-            }.value
-            guard !nodes.isEmpty else {
-                throw HarborProxyError.invalid("VPN Gate 名单没有可识别的节点")
-            }
-            return nodes
-        }
-
-        let activeProxyPort = running && healthy ? localPort : nil
-        var candidates: [HarborProxyNode] = []
-        var usedProxyPort: Int?
-        var source = "direct"
-        var tunnel: HarborWARPDiscoveryPool.Lease?
-        var lastFailure = "独立通道或节点来源暂时不可用"
-        detail = "正在准备独立通道获取 VPN Gate 名单"
-        do {
-            let independent = try await prepareIndependentVPNGateTunnel(cancellation: cancellation)
-            tunnel = independent
-            candidates = try await fetch(httpPort: independent.httpPort)
-            usedProxyPort = independent.httpPort
-            source = "warp"
-        } catch {
-            lastFailure = error.localizedDescription
-            await tunnel?.close()
-            tunnel = nil
-        }
-        if candidates.isEmpty {
-            for port in activeProxyPort.map({ [Optional($0), nil] }) ?? [nil] {
-                guard !cancellation.isCancelled, !Task.isCancelled else { throw CancellationError() }
-                do {
-                    candidates = try await fetch(httpPort: port)
-                    usedProxyPort = port
-                    source = port == nil ? "direct" : "underlay"
-                    break
-                } catch { lastFailure = error.localizedDescription }
+        request.timeoutInterval = 10
+        detail = "正在获取 VPN Gate 官方名单"
+        let feed = try await withVPNGateHTTPPort(using: path, cancellation: cancellation) { port in
+            do {
+                return try await fetchSubscriptionText(request,
+                    configuration: HarborProxyHTTP.configuration(httpPort: port), cancellation: cancellation).text
+            } catch let error as URLError where
+                [.timedOut, .cannotConnectToHost, .networkConnectionLost].contains(error.code) {
+                try await Task.sleep(for: .milliseconds(750))
+                guard !cancellation.isCancelled else { throw CancellationError() }
+                return try await fetchSubscriptionText(request,
+                    configuration: HarborProxyHTTP.configuration(httpPort: port), cancellation: cancellation).text
             }
         }
-        guard !candidates.isEmpty else {
-            await tunnel?.close()
-            throw HarborProxyError.invalid("无法获取 VPN Gate 名单：" + lastFailure)
-        }
-        detail = "已获取 \(candidates.count) 个志愿候选，正在预筛入口"
-        let ranked = await HarborVPNGatePortScanner.rank(
-            candidates, socksPort: usedProxyPort.map { $0 + 1 }, cancellation: cancellation)
-        detail = "正在识别家宽入口类型"
-        let classification = HarborLatencyCancellation()
-        let observer = cancellation.observe { classification.cancel() }
-        let deadline = Task {
-            do { try await Task.sleep(for: .seconds(120)) } catch { return }
-            classification.cancel()
-        }
-        let evidence = await HarborVPNGateNetworkClassifier.classify(
-            ranked, cached: nodeNetworkEvidence, proxyPort: usedProxyPort, cancellation: classification,
-            networkEpoch: connectionCoordinator.networkEpoch, probeRouteID: source)
-        deadline.cancel()
-        if let observer { cancellation.removeObserver(observer) }
-        await tunnel?.close()
         try Task.checkCancellation()
         guard !cancellation.isCancelled, !shuttingDownConnection else { throw CancellationError() }
-        nodeNetworkEvidence.merge(evidence) { _, latest in latest }
-        proxyAudit("vpngate_catalog", note: "route=\(source) candidates=\(ranked.count) classified=\(evidence.count) partial=\(classification.isCancelled)")
-        return ranked
+        let (receipt, candidates) = await Task.detached(priority: .utility) {
+            let digest = Data(SHA256.hash(data: Data(feed.utf8)))
+            let receipt = VPNGateFeedReceipt(url: url, digest: digest, pathID: path.id, checkedAt: .now,
+                                             parserVersion: VPNGateFeedReceipt.currentParserVersion)
+            let unchanged = cacheMatchesParser && !cached.isEmpty && previous?.url == url && previous?.digest == digest
+            return (receipt, unchanged ? nil : HarborVPNGate.parse(feed, subscriptionID: id))
+        }.value
+        try Task.checkCancellation()
+        guard !cancellation.isCancelled, !shuttingDownConnection else { throw CancellationError() }
+        guard let candidates else {
+            return .init(nodes: cached, rejected: 0, usage: nil,
+                         vpnGateReceipt: receipt, reusedVPNGateList: true)
+        }
+        guard !candidates.isEmpty else { throw HarborProxyError.invalid("VPN Gate 名单没有可识别的节点") }
+        proxyAudit("vpngate_catalog", note: "route=\(path.base == nil ? "direct" : "current") candidates=\(candidates.count)")
+        return .init(nodes: candidates, rejected: 0, usage: nil, vpnGateReceipt: receipt)
+    }
+
+    private func withVPNGateHTTPPort<Value>(
+        using path: VPNGatePath, cancellation: HarborLatencyCancellation,
+        _ operation: @MainActor (Int?) async throws -> Value
+    ) async throws -> Value {
+        guard let base = path.base else { return try await operation(nil) }
+        guard let batch = await HarborMihomoProbeBatch.start(nodes: [base], root: root,
+                cancellation: cancellation, exposeProxy: true) else {
+            throw HarborProxyError.invalid("当前节点的 VPN Gate 请求通道未就绪")
+        }
+        do {
+            guard let port = batch.proxyPort else { throw HarborProxyError.invalid("当前节点的 HTTP 入口未就绪") }
+            let result = try await operation(port)
+            await batch.close()
+            return result
+        } catch {
+            await batch.close()
+            throw error
+        }
     }
 
     private var favoriteNodeIDs: Set<String> {
@@ -2177,13 +3211,14 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
-    /// No Xray restart is performed. Preserve matching profile IDs, aliases
+    /// Preserve matching profile IDs, aliases
     /// and favorites; retain an active endpoint removed by the provider until
     /// the user explicitly connects to a new profile.
     private struct SubscriptionNodeUpdate {
         let count: Int
         let retainedActive: Bool
         let duplicatesRemoved: Int
+        let probeIDs: Set<String>
 
         var duplicateSummary: String {
             duplicatesRemoved > 0 ? "；已合并 \(duplicatesRemoved) 个重复节点" : ""
@@ -2219,8 +3254,12 @@ final class HarborProxyManager: ObservableObject {
             }
         )
         nodes = merged.nodes
+        markMihomoCatalogPending()
         selectedID = merged.selectedID
         probeResults = probeResults.filter { validIDs.contains($0.key) && !changedIDs.contains($0.key) }
+        downloadResults = downloadResults.filter {
+            byID[$0.key]?.endpointSignature == $0.value.endpointSignature
+        }
         exitGeoFailureCounts = exitGeoFailureCounts.filter { validIDs.contains($0.key) && !changedIDs.contains($0.key) }
         exitGeoAttemptedAt = exitGeoAttemptedAt.filter { validIDs.contains($0.key) && !changedIDs.contains($0.key) }
         exitGeoPendingIDs = exitGeoPendingIDs.filter { validIDs.contains($0) }
@@ -2229,11 +3268,16 @@ final class HarborProxyManager: ObservableObject {
         }
         store.warpProbeEndpoints = store.warpProbeEndpoints?.filter { !changedIDs.contains($0.key) }
         subscriptionUpdatedAt[id] = .now
-        let count = merged.nodes.filter { $0.subscriptionID == id }.count
+        let refreshed = merged.nodes.filter { $0.subscriptionID == id }
+        let probeIDs: Set<String> = latencyAfterSubscriptionRefresh ? Set(refreshed.filter {
+            HarborMihomoCatalog.permitsAutomaticProbes(protocolName: $0.protocolName) &&
+                (previous[$0.id] == nil || changedIDs.contains($0.id))
+        }.map(\.id)) : []
         return SubscriptionNodeUpdate(
-            count: count,
+            count: refreshed.count,
             retainedActive: merged.retainedActiveNode,
-            duplicatesRemoved: max(0, incoming.count - count)
+            duplicatesRemoved: max(0, incoming.count - refreshed.count),
+            probeIDs: probeIDs
         )
     }
 
@@ -2244,6 +3288,7 @@ final class HarborProxyManager: ObservableObject {
         guard !drop.isEmpty else { return }
         store.retainedRuntimeNodeIDs = keep
         nodes.removeAll { drop.contains($0.id) && $0.subscriptionID.isEmpty }
+        markMihomoCatalogPending()
         let ids = Set(nodes.map(\.id))
         for id in drop where !ids.contains(id) {
             probeResults.removeValue(forKey: id)
@@ -2265,9 +3310,69 @@ final class HarborProxyManager: ObservableObject {
         await queueActivation(id, restart: true, userInitiated: true)
     }
 
-    func reapplyRouting() async {
-        guard running, let activeNodeID else { return }
-        await queueActivation(activeNodeID, restart: true, userInitiated: false)
+    func setRoutingMode(_ mode: HarborProxyRoutingMode) async {
+        do {
+            try await applyRouting(mode: mode)
+        } catch {
+            detail = "路由规则未确认应用：" + error.localizedDescription
+        }
+    }
+
+    private func applyRouting(mode: HarborProxyRoutingMode? = nil, forced: [String]? = nil,
+                              direct: [String]? = nil) async throws {
+        guard configurationLoaded else { throw HarborProxyError.invalid("代理配置尚未加载") }
+        while activationInProgress || connectionTransition || busy {
+            guard !shuttingDownConnection else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        try Task.checkCancellation()
+        guard !shuttingDownConnection else { throw CancellationError() }
+        let nextMode = mode ?? routingMode
+        let nextForced = forced ?? forcedProxyDomains
+        let nextDirect = direct ?? directProxyDomains
+        let legacyNeedsReload = (nextMode != routingMode || nextForced != forcedProxyDomains) && nextMode != .direct
+
+        if hasMihomoRuntime {
+            guard mihomoState?.ready == true else { throw HarborProxyError.invalid("常驻代理尚未就绪") }
+            connectionTransition = true
+            defer { connectionTransition = false }
+            let policy = await RoutingPolicy.read(mode: nextMode, forcedDomains: nextForced, directDomains: nextDirect,
+                automaticEnabled: mihomoState?.routingPolicy?.automaticEnabled == true)
+            try Task.checkCancellation()
+            guard !shuttingDownConnection else { throw CancellationError() }
+            if activePolicy != policy {
+                let client = HarborProxyAgentClient.shared
+                do {
+                    adoptMihomoState(try await client.updateMihomoRouting(policy: policy.resident))
+                } catch {
+                    if let state = try? await client.inspect().mihomoResident { adoptMihomoState(state) }
+                    guard activePolicy == policy else { throw error }
+                }
+                detail = "分流规则已在线应用"
+            }
+            if let port = localPort, systemManaged {
+                do {
+                    let conflicts = try await HarborSystemProxy.reconcileResidentBypass(
+                        port: port, forcedDomains: nextForced)
+                    systemBypassSyncFailed = false
+                    showSystemRoutingConflicts(conflicts)
+                } catch {
+                    systemBypassSyncFailed = true
+                    systemRoutingWarning = "内核规则已应用，但 macOS 代理例外未能同步。"
+                }
+            }
+        }
+
+        routingMode = nextMode
+        forcedProxyDomains = nextForced
+        directProxyDomains = nextDirect
+        persist()
+
+        if !running { detail = "分流规则已保存，下次连接生效" }
+        else if !hasMihomoRuntime, let id = activeNodeID {
+            if legacyNeedsReload { await queueActivation(id, restart: true, userInitiated: false) }
+            else { detail = "分流规则已保存，直连设置将在启动常驻代理后应用" }
+        }
     }
 
     /// All rows are selectable, including while a previous node is starting.
@@ -2276,18 +3381,42 @@ final class HarborProxyManager: ObservableObject {
         await queueActivation(id, restart: false, userInitiated: true)
     }
 
+    func activateAutomatic(scope: HarborProxyAutomaticScope) async {
+        guard canSelectAutomatic else {
+            detail = "自动选点需要常驻 Mihomo 和至少一个支持的普通节点"
+            return
+        }
+        guard automaticScopeHasCandidates(scope) else {
+            detail = "所选范围没有可参与自动选点的普通节点"
+            return
+        }
+        if automaticScope != scope {
+            automaticScope = scope
+            markMihomoCatalogPending()
+            persist()
+        }
+        await activate(HarborMihomoCatalog.automaticSelectionID)
+    }
+
     private func queueActivation(_ id: String, restart: Bool, userInitiated: Bool) async {
-        guard !shuttingDownConnection, configurationLoaded, nodes.contains(where: { $0.id == id }) else {
+        if warpEndpointTesting {
+            detail = "WARP Endpoint 正在独立测试，请先取消或完成测速再连接"
+            return
+        }
+        guard !shuttingDownConnection, !quittingApplication, configurationLoaded,
+              id == HarborMihomoCatalog.automaticSelectionID || nodes.contains(where: { $0.id == id }) else {
             detail = "所选节点已不存在，请刷新订阅"
             return
         }
         if userInitiated {
             cancelGatewayRecovery(reset: true)
-            attemptedFallbackIDs = [id]
-            lastFallbackAttempt = nil
         }
         activeHealthCancellation?.cancel()
         guard connectionCoordinator.enqueue(id, restart: restart, userInitiated: userInitiated) else { return }
+        if userInitiated { lastSwitchFailure = nil }
+        // The old exit observer cannot sample the fixed listener while the
+        // Selector is changing to a new node.
+        if mihomoState != nil { cancelActiveExitClassification() }
         switchingNodeID = id
         // The previous candidate may still be completing a 30-second OpenVPN
         // handshake. The latest user click should supersede that test now,
@@ -2300,6 +3429,7 @@ final class HarborProxyManager: ObservableObject {
             switchingNodeID = nil
         }
 
+        if userInitiated && !bootstrapped && !bootstrapping { await bootstrap() }
         while let request = connectionCoordinator.takeNext() {
             defer { connectionCoordinator.finishRequest(request) }
             // Startup, subscription refresh, and another switch can be in progress.
@@ -2311,6 +3441,7 @@ final class HarborProxyManager: ObservableObject {
             // A newer click arrived while waiting for another operation.
             // Do not start an obsolete preflight or stop the active core.
             if shuttingDownConnection || Task.isCancelled { return }
+            guard bootstrapped else { return }
             if !connectionCoordinator.accepts(request) { continue }
             let priority: HarborProbePriority = request.userInitiated ? .switching : .recovery
             await HarborProbeScope.$priority.withValue(priority) {
@@ -2319,23 +3450,21 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
-    private func activateOne(_ id: String, restart: Bool, userInitiated: Bool,
-                             replacementPort: Int? = nil,
-                             fallback: HarborProxyFallbackPolicy.ExitConstraint? = nil) async {
+    private func activateOne(_ id: String, restart: Bool, userInitiated: Bool) async {
         guard !shuttingDownConnection, !connectionTransition else { return }
-        guard networkOnline else {
-            detail = "当前网络离线，已暂停代理连接"
-            return
-        }
-        guard let requestedNode = nodes.first(where: { $0.id == id }) else {
+        // Explicit local selection remains available when WAN is offline.
+        // Remote availability is reported independently by health checks.
+        let automatic = id == HarborMihomoCatalog.automaticSelectionID
+        let candidate = nodes.first(where: { $0.id == id })
+        guard automatic || candidate != nil else {
             detail = "所选节点已不存在"
             return
         }
         connectionTransition = true
         defer { connectionTransition = false }
         let cancellation = HarborLatencyCancellation()
-        guard let transaction = connectionCoordinator.begin(nodeID: id, endpointSignature: requestedNode.endpointSignature,
-                                                timeout: .seconds(300), source: replacementPort != nil ? .reconfiguration : (userInitiated ? .user : (running ? .recovery : .startup))) else { return }
+        guard let transaction = connectionCoordinator.begin(nodeID: id, endpointSignature: candidate?.endpointSignature ?? id,
+                                                timeout: .seconds(300), source: userInitiated ? .user : (running ? .recovery : .startup)) else { return }
         activationPreflightCancellation = cancellation
         let deadlineTask = Task {
             do { try await Task.sleep(until: transaction.deadline, clock: .continuous) }
@@ -2348,39 +3477,23 @@ final class HarborProxyManager: ObservableObject {
             activationPreflightCancellation = nil
         }
         func transactionValid() -> Bool {
-            (fallback == nil || fallbackPolicy.permits(nodeID: id, signature: requestedNode.endpointSignature))
-                && !connectionCoordinator.hasPending && !shuttingDownConnection && !cancellation.isCancelled
+            !connectionCoordinator.hasPending && !shuttingDownConnection && !cancellation.isCancelled
                 && !Task.isCancelled && connectionCoordinator.accepts(transaction, endpointSignature:
-                    nodes.first(where: { $0.id == id })?.endpointSignature)
+                    automatic ? id : nodes.first(where: { $0.id == id })?.endpointSignature)
         }
-        let previousID = activeNodeID
-        let previousPort = localPort ?? configuredHTTPPort
         let wasRunning = running
-        let wantsSystemProxy = HarborProxyConnectionIntent.shouldManageSystemProxy(
-            persistedPreference: autoManageSystemProxy,
-            userInitiated: userInitiated
-        )
-
-        // The requested profile is only committed after its Xray listeners
-        // and actual outbound identity have been verified.
         proxyAudit("switch_requested", nodeID: id, note: "running=\(wasRunning)")
-
-        if wasRunning && previousID == id && !restart && localGateway != nil {
-            if checkingConnectivity {
-                detail = "当前节点已启动，正在完成网络检测"
-                return
-            }
-            if healthy {
-                if !systemManaged && wantsSystemProxy {
-                    await applySystemProxy(interactive: userInitiated)
-                }
-                if userInitiated, !shuttingDownConnection, !cancellation.isCancelled {
-                    setResumeConnectionOnLaunch(true)
-                }
-                return
-            }
+        if automatic {
+            guard canSelectAutomatic else { return }
+            let policy = await desiredRoutingPolicy(enableAutomatic: true)
+            guard transactionValid() else { return }
+            await activateMihomo(nil, policy: policy,
+                                 userInitiated: userInitiated, transactionValid: transactionValid)
+            return
         }
-
+        guard let requestedNode = candidate else { return }
+        let policy = await desiredRoutingPolicy()
+        guard transactionValid() else { return }
         if (requestedNode.protocolName == "openvpn" ||
             HarborIndependentWARP.isBuiltIn(requestedNode)), !mihomoInstalled {
             detail = "Mihomo 内核未安装，原连接保持不变"
@@ -2391,669 +3504,64 @@ final class HarborProxyManager: ObservableObject {
             detail = "当前节点的代理内核不可用，原连接未改变"
             return
         }
-        let policy = await RoutingPolicy.read(ruleMode: routingRules, forcedDomains: forcedProxyDomains)
-        guard transactionValid() else { return }
-        // Pause bulk probing before preflight so activation does not compete
-        // with multiple temporary engines for CPU and connection slots.
-        if latencyTesting { cancelLatencyTests() }
-        // Legacy adopted listeners stay intact until explicitly stopped. New
-        // connections and every subsequent switch use a fixed TCP gateway.
-        if localGateway != nil || (!wasRunning && child == nil && underlayChild == nil
-            && adoptedPID == nil && !FileManager.default.fileExists(atPath: runtimeRecordURL.path)) {
-            await activateGateway(requestedNode, policy: policy, replacementPort: replacementPort,
-                                  wantsSystemProxy: wantsSystemProxy, userInitiated: userInitiated,
-                                  cancellation: cancellation, transactionValid: transactionValid, fallback: fallback)
+        guard !HarborGatewayConfiguration.conflictsWithLocalListener(host: requestedNode.host, port: requestedNode.port,
+            httpPort: localPort ?? configuredHTTPPort, hosts: policy.localHostAddresses) else {
+            reportSwitchFailure(id, stage: "endpoint", message: "节点指向 Harbor 的本地监听端口，请选择其他节点",
+                                userInitiated: userInitiated)
             return
         }
-        guard fallback == nil else { return }
-        await migrateLegacyConnection(requestedNode, policy: policy,
-            targetPort: replacementPort ?? previousPort, wantsSystemProxy: wantsSystemProxy,
-            userInitiated: userInitiated, cancellation: cancellation, transactionValid: transactionValid)
-    }
-
-    /// Stage a verified resident route on a separate loopback pair before
-    /// touching the old process or its system proxy. The same tested engine
-    /// is then attached to the requested fixed port after the legacy pair
-    /// becomes free. Persist the migration intent for crash reconciliation.
-    private func migrateLegacyConnection(
-        _ node: HarborProxyNode, policy: RoutingPolicy, targetPort: Int,
-        wantsSystemProxy: Bool, userInitiated: Bool,
-        cancellation: HarborLatencyCancellation, transactionValid: () -> Bool
-    ) async {
-        guard !FileManager.default.fileExists(atPath: legacyMigrationURL.path) else {
-            detail = "上次迁移尚未结束，请先断开代理并完成清理"
-            return
-        }
-        guard running, let oldPort = localPort, localGateway == nil else {
-            detail = "旧代理状态未确认，请先恢复原系统代理并清理旧内核"
-            return
-        }
-        guard !HarborSystemProxy.otherServiceReferencesListener(oldPort),
-              !HarborSystemProxy.referencesListener(oldPort) || HarborSystemProxy.ownedHTTPPort == oldPort else {
-            detail = "旧入口仍被其他网络服务使用，已保留原连接；请先处理系统代理冲突"
-            return
-        }
-        let stagingPorts = stride(from: 18100, through: 18198, by: 2)
-        let availablePort = stagingPorts.first { port in
-            guard abs(port - oldPort) > 1, abs(port - targetPort) > 1 else { return false }
-            return !portListening(port) && !portListening(port + 1)
-                && !HarborSystemProxy.referencesListener(port)
-        }
-        guard let stage = availablePort, let staging = try? HarborAgentGateway(httpPort: stage) else {
-            detail = "没有可安全使用的迁移入口，旧连接未改变"
-            return
-        }
-        let record = LegacyMigration(oldPort: oldPort, stagingPort: stage, targetPort: targetPort,
-                                     wasManaged: HarborSystemProxy.ownedHTTPPort == oldPort)
-        do { try HarborProbeFiles.replace(JSONEncoder().encode(record), at: legacyMigrationURL) }
-        catch { detail = "迁移记录无法写入，旧连接未改变"; return }
-
-        var candidate: GatewayBackend?
-        do {
-            guard await runtimeSupervisor.reap(excluding: []), transactionValid() else {
-                throw HarborProxyError.invalid("残留候选尚未回收")
-            }
-            try await staging.start()
-            var protected = Set([oldPort, oldPort + 1, stage, stage + 1, targetPort, targetPort + 1])
-            if let underlayPort { protected.formUnion([underlayPort, underlayPort + 1]) }
-            let verified = try await prepareGatewayCandidate(node, policy: policy,
-                protectedPorts: protected, cancellation: cancellation)
-            candidate = verified
-            guard transactionValid(), verified.alive else { throw CancellationError() }
-            try await staging.route(to: verified.agentRoute(), cancellation: cancellation)
-            guard transactionValid(), verified.alive else { throw CancellationError() }
-            if record.wasManaged {
-                guard HarborSystemProxy.ownedHTTPPort == oldPort else {
-                    throw HarborProxyError.invalid("系统代理所有权已变化")
-                }
-                try await HarborSystemProxy.enable(port: stage, forcedProxyDomains: policy.forcedDomains,
-                                                   automaticBypass: policy.localHosts)
-                guard HarborSystemProxy.ownedHTTPPort == stage else {
-                    throw HarborProxyError.invalid("迁移入口未确认生效")
-                }
-            }
-            guard !HarborSystemProxy.referencesListener(oldPort), transactionValid() else {
-                throw HarborProxyError.invalid("旧入口仍被引用或迁移已取消")
-            }
-            // Legacy stop is allowed only after the system has ceased using
-            // it. Keep the new route even if cleanup cannot be confirmed.
-            guard await stopCore() else { throw HarborProxyError.invalid("旧内核尚未完全退出") }
-            guard let snapshot = try? await HarborProxyAgentClient.shared.inspect(),
-                  adoptResidentProxy(snapshot) else {
-                detail = "迁移入口已保留，等待重新核对独立服务"
+        var relayRoute: HarborVPNGateResidentRoute?
+        if requestedNode.protocolName == "openvpn" {
+            guard let path = preferredVPNGatePath else { detail = vpnGatePathUnavailable; return }
+            if let issue = path.issue(for: requestedNode) { detail = issue.title; return }
+            relayRoute = path.residentRoute
+        } else if HarborIndependentWARP.isBuiltIn(requestedNode) && !HarborWARPWireGuardProfile.isImportedNode(requestedNode) {
+            guard let account = store.warpAccount, (try? account.validate()) != nil else {
+                detail = "请先导入 WireGuard Profile，或在「代理设置 → WARP 工具」中创建 MASQUE 凭据"
                 return
             }
-            autoManageSystemProxy = wantsSystemProxy
-            selectedID = node.id
-            if userInitiated { resumeConnectionOnLaunch = true }
-            await finishLegacyMigration(record, policy: policy)
-            if !record.wasManaged, wantsSystemProxy, transactionValid(), healthy {
-                await applySystemProxy(interactive: userInitiated, policy: policy)
-            }
-            startLivenessMonitoring()
-            persist()
-        } catch {
-            if record.wasManaged && HarborSystemProxy.ownedHTTPPort == stage &&
-                portListening(oldPort) && portListening(oldPort + 1) {
-                // Rollback only while our staging settings remain owned.
-                _ = try? await HarborSystemProxy.enable(port: oldPort, forcedProxyDomains: activePolicy?.forcedDomains ?? policy.forcedDomains,
-                    automaticBypass: activePolicy?.localHosts ?? policy.localHosts)
-            }
-            if !HarborSystemProxy.referencesListener(stage), await staging.stop() {
-                if let candidate { await disposeGatewayBackend(candidate) }
-                try? FileManager.default.removeItem(at: legacyMigrationURL)
-                detail = "旧代理迁移未完成，保留原连接：" + error.localizedDescription
-            } else {
-                detail = "迁移入口可能仍被系统使用，已保留进程和恢复记录：" + error.localizedDescription
-            }
+            let endpoint = store.warpEndpoint ?? HarborWARPEndpoint(host: "162.159.198.2")
+            guard endpoint.isValid else { detail = "原 MASQUE Endpoint 无效"; return }
+            relayRoute = .masque(account: account, endpoint: endpoint)
         }
-    }
-
-    /// Reuse the staged engine. Do not stop it merely to return to the
-    /// configured port. A failed final bind leaves the staging route usable.
-    private func finishLegacyMigration(_ record: LegacyMigration, policy: RoutingPolicy) async {
-        guard let staging = localGateway, staging.port == record.stagingPort,
-              let backend = gatewayBackend, backend.alive,
-              !FileManager.default.fileExists(atPath: runtimeRecordURL.path),
-              let target = try? HarborAgentGateway(httpPort: record.targetPort) else { return }
-        do {
-            try await target.start()
-            try await target.route(to: backend.agentRoute())
-            if record.wasManaged {
-                guard HarborSystemProxy.ownedHTTPPort == record.stagingPort else {
-                    throw HarborProxyError.invalid("迁移入口所有权已变化")
-                }
-                try await HarborSystemProxy.enable(port: record.targetPort,
-                    forcedProxyDomains: policy.forcedDomains, automaticBypass: policy.localHosts)
-                guard HarborSystemProxy.ownedHTTPPort == record.targetPort else {
-                    throw HarborProxyError.invalid("固定入口未确认生效")
-                }
-            }
-            localGateway = target
-            localPort = record.targetPort
-            configuredHTTPPort = record.targetPort
-            if await staging.stop() {
-                migrationGateway = nil
-                try? FileManager.default.removeItem(at: legacyMigrationURL)
-                detail = "旧代理已迁移至固定入口"
-            } else {
-                migrationGateway = staging
-                detail = "固定入口已迁移，旧迁移入口仍被引用"
-            }
-        } catch {
-            if !HarborSystemProxy.referencesListener(record.targetPort) {
-                _ = await target.stop()
-            } else {
-                migrationGateway = target
-            }
-            detail = "暂时使用已验证迁移入口，原固定端口尚未恢复：" + error.localizedDescription
-        }
-        refreshSystemProxyState(synchronizeOwnership: true)
-    }
-
-    /// Fixed-listener path. Candidate engines are never discarded and
-    /// recreated after validation; the exact tested instance becomes active.
-    private func activateGateway(
-        _ node: HarborProxyNode, policy: RoutingPolicy, replacementPort: Int?,
-        wantsSystemProxy: Bool, userInitiated: Bool,
-        cancellation: HarborLatencyCancellation, transactionValid: () -> Bool,
-        fallback: HarborProxyFallbackPolicy.ExitConstraint? = nil
-    ) async {
-        connectionPhase = gatewayBackend == nil ? .preparing : .switching
-        defer {
-            if [.preparing, .validating, .switching].contains(connectionPhase) {
-                connectionPhase = !networkOnline ? .offline : (healthy ? .connected : .failed)
-            }
-        }
-        if FileManager.default.fileExists(atPath: legacyMigrationURL.path) {
-            guard let data = try? Data(contentsOf: legacyMigrationURL), data.count <= 4096,
-                  let record = try? JSONDecoder().decode(LegacyMigration.self, from: data),
-                  let backend = gatewayBackend else {
-                detail = "旧代理迁移记录尚未确认，请先恢复系统代理"; return
-            }
-            if localPort == record.stagingPort && migrationGateway == nil {
-                await finishLegacyMigration(record, policy: backend.policy)
-            }
-            guard !FileManager.default.fileExists(atPath: legacyMigrationURL.path) else {
-                detail = "旧代理迁移尚未完成，当前已验证入口保持运行"; return
-            }
-        }
-        guard migrationGateway == nil else {
-            detail = "上次端口迁移需要恢复系统代理，恢复完成后才能切换"
-            return
-        }
-        let entryPort = replacementPort ?? localPort ?? configuredHTTPPort
-        let previousGateway = localGateway
-        let previousBackend = gatewayBackend
-        let previousPort = localPort
-        if let previousPort, entryPort != previousPort,
-           HarborSystemProxy.otherServiceReferencesListener(previousPort) {
-            detail = "其他网络服务仍使用当前端口，请先恢复系统代理后再更改端口"
-            return
-        }
-        let retained = (previousBackend?.engineIDs ?? []).union(drainingBackend?.engineIDs ?? [])
-        guard await runtimeSupervisor.reap(excluding: retained), transactionValid() else {
-            detail = "上次候选内核清理尚未完成，原连接保持不变"
-            return
-        }
-
-        let gateway: HarborAgentGateway
-        do {
-            if let previousGateway, entryPort == previousPort {
-                gateway = previousGateway
-            } else {
-                gateway = try HarborAgentGateway(httpPort: entryPort)
-            }
-            if !gateway.isReady { try await gateway.start() }
-        } catch {
-            detail = "固定代理入口启动失败，未更改系统代理"
-            return
-        }
-
-        let isNewGateway = previousGateway !== gateway
-        func retainOrStopUncommittedGateway() async {
-            guard isNewGateway else { return }
-            if previousGateway == nil, HarborSystemProxy.referencesListener(entryPort) {
-                // An interrupted previous session still points here. Keep the
-                // entry bound, with no route, rather than silently bypassing.
-                localGateway = gateway
-                localPort = entryPort
-            } else if !(await gateway.stop()) {
-                if previousGateway == nil { localGateway = gateway; localPort = entryPort }
-                else { migrationGateway = gateway }
-            }
-        }
-
-        guard transactionValid() else {
-            await retainOrStopUncommittedGateway()
-            return
-        }
-
-        connectionPhase = .validating
-        let candidate: GatewayBackend
-        do {
-            var protectedPorts = Set([entryPort, entryPort + 1])
-            if let previousPort { protectedPorts.formUnion([previousPort, previousPort + 1]) }
-            if let previousBackend {
-                protectedPorts.formUnion([previousBackend.primary.port, previousBackend.primary.port + 1])
-                if let base = previousBackend.underlay { protectedPorts.formUnion([base.port, base.port + 1]) }
-            }
-            candidate = try await prepareGatewayCandidate(node, policy: policy, protectedPorts: protectedPorts,
-                                                          cancellation: cancellation, requiresObservedExit: fallback != nil)
-        } catch {
-            await retainOrStopUncommittedGateway()
-            guard transactionValid() else { return }
-            status = previousBackend?.alive == true && previousGateway?.isReady == true ? "已连接" : "连接失败"
-            detail = "候选后端验证失败，未切换路由：" + error.localizedDescription
-            proxyAudit("gateway_candidate_failed", nodeID: node.id, note: "code=\((error as NSError).code)")
-            return
-        }
-
-        guard transactionValid(), candidate.alive, gateway.isReady else {
-            await disposeGatewayBackend(candidate)
-            await retainOrStopUncommittedGateway()
-            return
-        }
-
-        if let fallback {
-            guard let ip = candidate.observedExitIP,
-                  let evidence = await HarborVPNGateNetworkClassifier.lookup(ip: ip,
-                      proxyPort: candidate.primary.port, cancellation: cancellation,
-                      networkEpoch: connectionCoordinator.networkEpoch),
-                  transactionValid(), fallback.matches(evidence: evidence, observedIP: ip) else {
-                await disposeGatewayBackend(candidate)
-                await retainOrStopUncommittedGateway()
-                detail = "备用节点实际出口与原连接不一致或证据不足，未切换"
+        let residentCompatible = relayRoute != nil || (try? HarborMihomoCatalog.outbound(for: requestedNode)) != nil
+        if hasMihomoRuntime {
+            guard residentCompatible else {
+                detail = "当前节点参数无法无损转换；保留原选择，不启动旧版网关"
                 return
             }
-            nodeExitNetworkEvidence[node.id] = evidence
-        }
-
-        guard let wasManaged = await prepareSystemProxyForActivation(),
-              transactionValid(), candidate.alive else {
-            await disposeGatewayBackend(candidate)
-            await retainOrStopUncommittedGateway()
+            await activateMihomo(requestedNode, policy: policy,
+                                 userInitiated: userInitiated, transactionValid: transactionValid, relayRoute: relayRoute)
             return
         }
-
-        // Bound the number of draining generations. Normal switches keep
-        // existing connections on their original engine; a third generation
-        // may close the oldest flows to avoid unbounded resource growth.
-        if let oldest = drainingBackend {
-            _ = await previousGateway?.closeConnections(backendID: oldest.primary.id)
-            let disposed = await disposeGatewayBackend(oldest)
-            if disposed { drainingBackend = nil }
-            let keep = retained.subtracting(oldest.engineIDs).union(candidate.engineIDs)
-            guard disposed, await runtimeSupervisor.reap(excluding: keep), transactionValid() else {
-                await disposeGatewayBackend(candidate)
-                await retainOrStopUncommittedGateway()
-                detail = "旧后端尚未回收，未切换路由"
-                return
-            }
-        }
-
-        guard transactionValid(), candidate.alive else {
-            await disposeGatewayBackend(candidate)
-            await retainOrStopUncommittedGateway()
-            return
-        }
-
-        // During the fixed-entry trial, a request sent to the old public
-        // port can reach the candidate even if the switch later rolls back.
-        // Retire all in-flight observations of that port first.
-        if !isNewGateway {
-            connectionGeneration &+= 1
-            activeHealthCancellation?.cancel()
-            checkingConnectivity = false
-            websiteCancellation?.cancel()
-            cancelActiveExitClassification()
-        }
-        do {
-            try await gateway.route(to: candidate.agentRoute(), cancellation: cancellation)
-        } catch {
-            await disposeGatewayBackend(candidate)
-            await retainOrStopUncommittedGateway()
-            if gateway === previousGateway, gateway.routingBackendID != previousBackend?.primary.id {
-                healthy = false
-                connectionPhase = .degraded
-            }
-            if !cancellation.isCancelled && !shuttingDownConnection {
-                detail = "固定入口未提交新线路：" + error.localizedDescription
-                if healthy { scheduleActiveExitClassification() }
-            }
-            return
-        }
-
-        // The RPC may have completed after a stop, network change, or
-        // newer click. The previous listener is still intact: do not let
-        // an obsolete port-change transaction take over system proxy.
-        if isNewGateway, previousGateway != nil, !transactionValid() {
-            if !HarborSystemProxy.referencesListener(entryPort), await gateway.stop() {
-                await disposeGatewayBackend(candidate)
-            } else {
-                migrationGateway = gateway
-                drainingBackend = candidate
-                detail = "过期切换的入口尚未安全释放，已保留恢复记录"
-            }
-            return
-        }
-
-        // A port change is the only case that requires changing the owned
-        // system listener while a healthy old gateway is still running.
-        if isNewGateway, previousGateway != nil, wasManaged {
+        if !wasRunning, localGateway == nil, child == nil, underlayChild == nil,
+           adoptedPID == nil, !runtimeSupervisor.hasEngines,
+           !FileManager.default.fileExists(atPath: runtimeRecordURL.path),
+           !FileManager.default.fileExists(atPath: legacyMigrationURL.path),
+           mihomoInstalled, residentCompatible {
             do {
-                try await HarborSystemProxy.enable(port: entryPort, forcedProxyDomains: policy.forcedDomains,
-                                                   automaticBypass: policy.localHosts)
-                for _ in 0..<10 where HarborSystemProxy.ownedHTTPPort != entryPort {
-                    try? await Task.sleep(for: .milliseconds(60))
+                let agent = try await HarborProxyAgentClient.shared.ensureMihomoAgent()
+                guard transactionValid() else { return }
+                guard agent.gateways.isEmpty, agent.engines.isEmpty,
+                      (agent.pendingLaunchPorts ?? [:]).isEmpty else {
+                    detail = "上一条连接尚未释放，暂时不能启动 Mihomo"
+                    return
                 }
+                if let state = agent.mihomoResident { adoptMihomoState(state) }
+                await activateMihomo(requestedNode, policy: policy,
+                                     userInitiated: userInitiated, transactionValid: transactionValid, relayRoute: relayRoute)
+                return
             } catch {
-                proxyAudit("gateway_port_migration_failed", nodeID: node.id, note: "code=\((error as NSError).code)")
-            }
-            if HarborSystemProxy.ownedHTTPPort != entryPort {
-                // Preserve both listeners if a partial system transaction
-                // might still refer to the new port. Explicit restoration
-                // will retire the extra listener.
-                if let previousBackend, previousBackend.alive {
-                    _ = try? await gateway.route(to: previousBackend.agentRoute(), closeOldConnections: true)
-                } else {
-                    await gateway.suspendRouting(closeExisting: true)
-                }
-                if HarborSystemProxy.referencesListener(entryPort) {
-                    migrationGateway = gateway
-                } else {
-                    if !(await gateway.stop()) { migrationGateway = gateway }
-                }
-                await disposeGatewayBackend(candidate)
-                refreshSystemProxyState(synchronizeOwnership: true)
-                detail = "系统代理端口迁移未确认，已保留原连接；请检查恢复状态"
+                detail = "无法核对代理服务状态，未启动新内核：" + error.localizedDescription
                 return
             }
         }
-
-        // No suspension between route commit and publishing the actual
-        // runtime identity. Once a system transaction has taken effect it
-        // must be reflected even if a newer user request arrived meanwhile.
-        connectionGeneration &+= 1
-        localGateway = gateway
-        gatewayBackend = candidate
-        child = candidate.primary.process
-        configPath = candidate.primary.configuration
-        underlayChild = candidate.underlay?.process
-        underlayConfigPath = candidate.underlay?.configuration
-        underlayPort = candidate.underlay?.port
-        if node.protocolName == "openvpn" { vpnGateUnderlayNodeID = candidate.underlayID }
-        activeWARPProfile = candidate.warp
-        if let endpoint = candidate.warp?.endpoint {
-            if HarborIndependentWARP.isBuiltIn(node) {
-                store.warpEndpoint = endpoint
-            } else if node.protocolName == "openvpn" {
-                if store.warpProbeEndpoints == nil { store.warpProbeEndpoints = [:] }
-                store.warpProbeEndpoints?[node.id] = endpoint
-            }
+        if userInitiated {
+            let message = wasRunning || localGateway != nil || child != nil || adoptedPID != nil
+                ? "当前旧版入口无法接受切换，可在断开后启用新版内核"
+                : "新版后台服务或节点配置尚未就绪，请检查代理设置"
+            reportSwitchFailure(id, stage: "runtime", message: message, userInitiated: true)
         }
-        activePolicy = policy
-        localPort = entryPort
-        configuredHTTPPort = entryPort
-        activeNodeID = node.id
-        selectedID = node.id
-        running = true
-        healthy = candidate.alive && gateway.isReady && gateway.routingBackendID == candidate.primary.id
-        if healthy {
-            cancelGatewayRecovery(reset: true)
-            connectionPhase = .connected
-        } else {
-            connectionPhase = .degraded
-        }
-        checkingConnectivity = false
-        lastActiveHealthCheckAt = .now
-        lastSuccessfulHealthCheckAt = healthy ? .now : nil
-        warpExitIP = candidate.warpExitIP
-        if let ip = candidate.observedExitIP, !HarborIndependentWARP.isBuiltIn(node) {
-            let existing = nodeExitLocations[node.id]?.location
-            let location = existing.flatMap { $0.ip == ip ? $0 : nil }
-                ?? HarborProxyIPLocation(ip: ip, countryCode: "ZZ")
-            nodeExitLocations[node.id] = HarborProxyExitLocation(location: location,
-                endpointSignature: node.endpointSignature, resolvedServerIP: entranceLocation(for: node)?.ip,
-                probeRouteID: currentVPNGateRouteID)
-        }
-        autoManageSystemProxy = wantsSystemProxy
-        status = healthy ? "已连接" : "代理连接异常"
-        detail = "HTTP 127.0.0.1:\(entryPort) · SOCKS5 \(entryPort + 1)"
-        if userInitiated, transactionValid() { resumeConnectionOnLaunch = true }
-        if let previousBackend {
-            if isNewGateway {
-                if let previousPort, HarborSystemProxy.referencesListener(previousPort), let previousGateway {
-                    // An inactive service changed during the migration. Keep
-                    // that listener alive and route it to the committed backend.
-                    do {
-                        try await previousGateway.route(to: candidate.agentRoute(), closeOldConnections: true)
-                        migrationGateway = previousGateway
-                        detail = "新端口已连接，旧端口仍被系统网络服务引用；恢复系统代理后释放"
-                        await disposeGatewayBackend(previousBackend)
-                    } catch {
-                        migrationGateway = previousGateway
-                        drainingBackend = previousBackend
-                        detail = "旧端口仍被系统引用，已保留其后端，请恢复系统代理"
-                    }
-                } else {
-                    if let previousGateway, !(await previousGateway.stop()) {
-                        migrationGateway = previousGateway
-                        drainingBackend = previousBackend
-                    } else { await disposeGatewayBackend(previousBackend) }
-                }
-            } else {
-                drainingBackend = previousBackend
-            }
-        }
-
-        startLivenessMonitoring()
-        cancelActiveExitClassification()
-        scheduleActiveExitClassification()
-        persist()
-        proxyAudit("gateway_route_committed", nodeID: node.id, note: "backend=\(candidate.primary.id.uuidString)")
-        if transactionValid(), wantsSystemProxy {
-            if !wasManaged || (!isNewGateway && previousBackend.map {
-                $0.policy.forcedDomains != policy.forcedDomains || $0.policy.localHosts != policy.localHosts
-            } == true) {
-                await applySystemProxy(interactive: userInitiated, policy: policy, reconfigure: wasManaged)
-            }
-        }
-        refreshSystemProxyState(synchronizeOwnership: true)
-        if let activeNode, !HarborIndependentWARP.isBuiltIn(activeNode) {
-            enqueueExitGeoRefresh(for: [activeNode])
-        }
-        await reapDrainedGatewayBackend()
-    }
-
-    private func prepareGatewayCandidate(
-        _ node: HarborProxyNode, policy: RoutingPolicy, protectedPorts: Set<Int>,
-        cancellation: HarborLatencyCancellation, requiresObservedExit: Bool = false
-    ) async throws -> GatewayBackend {
-        if HarborIndependentWARP.isBuiltIn(node) {
-            return try await prepareFormalWARPCandidate(node, policy: policy,
-                protectedPorts: protectedPorts, cancellation: cancellation, requiresObservedExit: requiresObservedExit)
-        }
-        guard node.protocolName == "openvpn" else {
-            return try await makeGatewayBackend(node, policy: policy, route: .direct,
-                protectedPorts: protectedPorts, cancellation: cancellation, requiresObservedExit: requiresObservedExit)
-        }
-        let previous = probeResults[node.id].flatMap { $0.succeeded && !$0.isStale() ? $0.probeRouteID : nil }
-        let base = workingVPNGateUnderlay
-        let cached = warpProfile(for: node)
-        var routes: [VPNGateRoute] = []
-        if let base, previous == base.routeID { routes.append(.underlay(base.nodeID)) }
-        if let cached, previous == cached.routeID { routes.append(.warp(cached)) }
-        routes.append(.direct)
-        if let base, previous != base.routeID { routes.append(.underlay(base.nodeID)) }
-        for route in routes {
-            guard !cancellation.isCancelled, !Task.isCancelled else { throw CancellationError() }
-            if let candidate = try? await makeGatewayBackend(node, policy: policy, route: route,
-                protectedPorts: protectedPorts, cancellation: cancellation, requiresObservedExit: requiresObservedExit) {
-                return candidate
-            }
-        }
-        guard !cancellation.isCancelled, !Task.isCancelled else { throw CancellationError() }
-        return try await prepareFormalWARPCandidate(node, policy: policy,
-            protectedPorts: protectedPorts, cancellation: cancellation, requiresObservedExit: requiresObservedExit)
-    }
-
-    /// Each discovery attempt is a formal agent-owned candidate. On success
-    /// retain that same engine and port pair; never restart a verified engine
-    /// merely to promote it. The existing screen-only pool stays independent.
-    private func prepareFormalWARPCandidate(
-        _ node: HarborProxyNode, policy: RoutingPolicy, protectedPorts: Set<Int>,
-        cancellation: HarborLatencyCancellation, requiresObservedExit: Bool
-    ) async throws -> GatewayBackend {
-        let epoch = connectionCoordinator.networkEpoch
-        let account = try await ensureWARPAccount(cancellation: cancellation)
-        let key = HarborWARPFormalDiscoveryPolicy.Key(accountID: account.id, nodeID: node.id,
-            endpointSignature: node.endpointSignature, networkEpoch: epoch)
-        guard formalWARPDiscovery.canAttempt(key) else {
-            throw HarborProxyError.invalid("独立通道处于失败冷却期，请稍后重试")
-        }
-        let attempts = HarborLatencyCancellation()
-        let observer = cancellation.observe { attempts.cancel() }
-        let deadline = ContinuousClock.now + .seconds(HarborWARPEndpoint.discoveryDeadlineSeconds)
-        let timer = Task {
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
-            attempts.cancel()
-        }
-        defer {
-            timer.cancel()
-            if let observer { cancellation.removeObserver(observer) }
-        }
-
-        let preferred = store.warpProbeEndpoints?[node.id] ?? store.warpEndpoint
-        let endpoints = HarborWARPEndpoint.discoveryAttempts(preferred: preferred)
-        for endpoint in endpoints {
-            guard !attempts.isCancelled, !Task.isCancelled, !shuttingDownConnection,
-                  networkOnline, epoch == connectionCoordinator.networkEpoch,
-                  ContinuousClock.now < deadline else { break }
-            do {
-                let profile = HarborWARPProfile(account: account, endpoint: endpoint)
-                let candidate = try await makeGatewayBackend(node, policy: policy, route: .warp(profile),
-                    protectedPorts: protectedPorts, cancellation: attempts, requiresObservedExit: requiresObservedExit)
-                guard !attempts.isCancelled, !Task.isCancelled, !shuttingDownConnection,
-                      networkOnline, epoch == connectionCoordinator.networkEpoch else {
-                    await disposeGatewayBackend(candidate)
-                    throw CancellationError()
-                }
-                formalWARPDiscovery.recordSuccess(key)
-                return candidate
-            } catch {
-                if cancellation.isCancelled || Task.isCancelled || shuttingDownConnection
-                    || epoch != connectionCoordinator.networkEpoch { throw CancellationError() }
-                proxyAudit("warp_candidate_failed", nodeID: node.id,
-                           note: "transport=\(endpoint.transport.rawValue)")
-            }
-        }
-        guard !cancellation.isCancelled, !Task.isCancelled, !shuttingDownConnection,
-              networkOnline, epoch == connectionCoordinator.networkEpoch else { throw CancellationError() }
-        formalWARPDiscovery.recordFailure(key)
-        throw HarborProxyError.invalid("正式 WARP 候选验证未通过，已保留原连接")
-    }
-
-    private func makeGatewayBackend(
-        _ node: HarborProxyNode, policy: RoutingPolicy, route: VPNGateRoute,
-        protectedPorts: Set<Int>, cancellation: HarborLatencyCancellation, requiresObservedExit: Bool
-    ) async throws -> GatewayBackend {
-        var base: HarborRuntimeEngineSupervisor.Engine?
-        var baseID: String?
-        var warp: HarborWARPProfile?
-        var main: HarborRuntimeEngineSupervisor.Engine?
-        let isWarp = HarborIndependentWARP.isBuiltIn(node)
-        let isOpenVPN = node.protocolName == "openvpn"
-        let aliases = policy.localHostAddresses.filter { $0.value.contains(where: HarborGatewayConfiguration.isLoopback) }.keys.sorted()
-        guard !(await gatewayEndpointLoops(node, protectedPorts: protectedPorts)) else {
-            throw HarborProxyError.invalid("节点入口指向本地代理端口，已拒绝递归连接")
-        }
-        do {
-            switch route {
-            case .direct: break
-            case .warp(let profile): warp = profile
-            case .underlay(let id):
-                guard isOpenVPN, let profile = nodes.first(where: {
-                    $0.id == id && $0.protocolName != "openvpn" && !HarborIndependentWARP.isBuiltIn($0)
-                }) else { throw HarborProxyError.invalid("底座节点不可用") }
-                guard !(await gatewayEndpointLoops(profile, protectedPorts: protectedPorts)) else {
-                    throw HarborProxyError.invalid("底座入口指向本地代理端口")
-                }
-                baseID = id
-                base = try await runtimeSupervisor.start(kind: .xray, root: root, cancellation: cancellation) { port in
-                    let ports = protectedPorts.union([port, port + 1])
-                    guard !(ports.contains(profile.port) && HarborGatewayConfiguration.isLoopback(profile.host)) else {
-                        throw HarborProxyError.invalid("底座入口与内部监听端口冲突")
-                    }
-                    let config = try HarborXrayConfig.make(node: profile, httpPort: port, ruleMode: false, routeAllViaProxy: true)
-                    return try HarborGatewayConfiguration.protectXray(config, ports: ports, aliases: aliases)
-                }
-            }
-            let engine = try await runtimeSupervisor.start(
-                kind: isWarp || isOpenVPN ? .mihomo : .xray, root: root,
-                cancellation: cancellation, dependencies: base.map { [$0] } ?? []
-            ) { port in
-                if isWarp {
-                    guard let warp else { throw HarborProxyError.invalid("WARP 通道配置尚未就绪") }
-                    let config = try HarborWARPConfig.make(profile: warp, httpPort: port)
-                    return try HarborGatewayConfiguration.protectMihomo(config,
-                        ports: protectedPorts.union([port, port + 1]), aliases: aliases, verificationOutbound: "warp")
-                }
-                var ports = protectedPorts.union([port, port + 1])
-                if let base { ports.formUnion([base.port, base.port + 1]) }
-                guard !(ports.contains(node.port) && HarborGatewayConfiguration.isLoopback(node.host)) else {
-                    throw HarborProxyError.invalid("节点入口与内部监听端口冲突")
-                }
-                let config = try policy.configuration(for: node, port: port, underlayPort: base?.port, warp: warp)
-                return try isOpenVPN
-                    ? HarborGatewayConfiguration.protectMihomo(config, ports: ports, aliases: aliases)
-                    : HarborGatewayConfiguration.protectXray(config, ports: ports, aliases: aliases)
-            }
-            main = engine
-            var warpExit: String?
-            if isWarp {
-                let report = await HarborWARPConnectivity.check(httpPort: engine.port)
-                guard report.verified else { throw HarborProxyError.invalid("WARP 出口验证失败") }
-                warpExit = report.exitIP
-            }
-
-            // Verify both protocols against the actual candidate, with
-            // multiple HTTPS targets and no environment proxy fallback.
-            var protocolsReady = await gatewayProtocolsReachable(port: engine.port, openVPN: isOpenVPN,
-                                                                 cancellation: cancellation)
-            if !protocolsReady, isOpenVPN, !cancellation.isCancelled, !Task.isCancelled {
-                // Allow a cold OpenVPN handshake another bounded verification wave.
-                protocolsReady = await gatewayProtocolsReachable(port: engine.port, openVPN: true,
-                                                                 cancellation: cancellation)
-            }
-            guard protocolsReady, !cancellation.isCancelled, !Task.isCancelled else {
-                throw HarborProxyError.invalid("候选 HTTP/SOCKS5 双协议验证未通过")
-            }
-            let exitIP: String?
-            if let warpExit { exitIP = warpExit }
-            else if requiresObservedExit {
-                exitIP = await gatewayObservedExit(socksPort: engine.port + 1, cancellation: cancellation)
-                guard exitIP != nil else { throw HarborProxyError.invalid("备用节点实际出口 IP 未验证") }
-            } else { exitIP = nil }
-            let candidate = GatewayBackend(nodeID: node.id, endpointSignature: node.endpointSignature,
-                                           observedExitIP: exitIP, primary: engine, underlay: base,
-                                           underlayID: baseID, warp: warp, warpExitIP: warpExit, policy: policy)
-            guard candidate.alive else { throw HarborProxyError.invalid("候选运行配置或进程身份已变化") }
-            return candidate
-        } catch {
-            if let main { _ = await runtimeSupervisor.stop(main) }
-            if let base { _ = await runtimeSupervisor.stop(base) }
-            throw error
-        }
-    }
-
-    private func gatewayEndpointLoops(_ node: HarborProxyNode, protectedPorts: Set<Int>) async -> Bool {
-        guard protectedPorts.contains(node.port) else { return false }
-        if HarborGatewayConfiguration.isLoopback(node.host) { return true }
-        if let resolved = await HarborNodeGeoIPResolver.resolvedIP(for: node.host) {
-            return HarborGatewayConfiguration.isLoopback(resolved)
-        }
-        return false
     }
 
     private func gatewayObservedExit(socksPort: Int, cancellation: HarborLatencyCancellation,
@@ -3088,37 +3596,46 @@ final class HarborProxyManager: ObservableObject {
         // Test the two entry protocols independently. A failed website does
         // not by itself invalidate an otherwise working connection.
         async let http = gatewayAnyHTTPSProbe(port: port, socks: false, targets: unique,
-                                              cancellation: cancellation)
+                                              timeout: openVPN ? 6 : 4, cancellation: cancellation)
         async let socks = gatewayAnyHTTPSProbe(port: port + 1, socks: true, targets: unique,
-                                               cancellation: cancellation)
+                                               timeout: openVPN ? 6 : 4, cancellation: cancellation)
         let (httpOK, socksOK) = await (http, socks)
         return httpOK && socksOK
     }
 
     private func gatewayAnyHTTPSProbe(
-        port: Int, socks: Bool, targets: [URL], cancellation: HarborLatencyCancellation
+        port: Int, socks: Bool, targets: [URL], timeout: Int, cancellation: HarborLatencyCancellation
     ) async -> Bool {
-        for target in targets {
-            guard !cancellation.isCancelled, !Task.isCancelled else { return false }
-            if await gatewayHTTPSProbe(port: port, socks: socks, target: target, cancellation: cancellation) {
+        await withTaskGroup(of: Bool.self) { group in
+            for (index, target) in targets.enumerated() {
+                group.addTask {
+                    if index > 0 {
+                        do { try await Task.sleep(for: .milliseconds(index * 250)) } catch { return false }
+                    }
+                    return await Self.gatewayHTTPSProbe(port: port, socks: socks, target: target,
+                                                       timeout: timeout, cancellation: cancellation)
+                }
+            }
+            for await verified in group where verified {
+                group.cancelAll()
                 return true
             }
+            return false
         }
-        return false
     }
 
-    private func gatewayHTTPSProbe(
-        port: Int, socks: Bool, target: URL, cancellation: HarborLatencyCancellation
+    private nonisolated static func gatewayHTTPSProbe(
+        port: Int, socks: Bool, target: URL, timeout: Int, cancellation: HarborLatencyCancellation
     ) async -> Bool {
         guard target.scheme?.lowercased() == "https", !cancellation.isCancelled, !Task.isCancelled else { return false }
         guard let lease = await HarborProbeBudget.requests.acquire(cancellation, priority: max(.health, HarborProbeScope.priority)) else { return false }
         let scheme = socks ? "socks5h" : "http"
         let result = try? await HarborProxyCommand.run(
             URL(fileURLWithPath: "/usr/bin/curl"),
-            arguments: ["--disable", "--silent", "--fail", "--max-time", "6", "--max-filesize", "16384",
+            arguments: ["--disable", "--silent", "--fail", "--max-time", String(timeout), "--max-filesize", "16384",
                         "--proto", "=https", "--proxy", "\(scheme)://127.0.0.1:\(port)", "--noproxy", "",
                         "--output", "/dev/null", "--write-out", "%{http_code}", "--url", target.absoluteString],
-            timeout: 7, outputLimit: 32, cancelled: { cancellation.isCancelled }
+            timeout: TimeInterval(timeout) + 0.5, outputLimit: 32, cancelled: { cancellation.isCancelled }
         )
         await HarborProbeBudget.requests.release(lease)
         guard let result, result.status == 0, !cancellation.isCancelled, !Task.isCancelled,
@@ -3134,40 +3651,39 @@ final class HarborProxyManager: ObservableObject {
         return true
     }
 
-    private func reapDrainedGatewayBackend() async {
-        guard let backend = drainingBackend, let localGateway, migrationGateway == nil,
+    private func reapDrainedGatewayBackends() async {
+        guard !drainingBackends.isEmpty, let localGateway, migrationGateway == nil,
               !shuttingDownConnection else { return }
         // Serialize cleanup against switching and explicit stop, including the
         // suspension points in the agent's connection-count and stop calls.
         let previousTransition = connectionTransition
         connectionTransition = true
         defer { connectionTransition = previousTransition }
-        guard await localGateway.connectionCount(backendID: backend.primary.id) == 0,
-              drainingBackend?.primary.id == backend.primary.id else { return }
-        if await disposeGatewayBackend(backend) {
-            drainingBackend = nil
-        } else {
-            proxyAudit("old_stop_failed", nodeID: backend.nodeID)
+        for backend in drainingBackends where backend.primary.id != gatewayBackend?.primary.id {
+            guard !shuttingDownConnection else { return }
+            guard await localGateway.connectionCount(backendID: backend.primary.id) == 0 else { continue }
+            if await disposeGatewayBackend(backend) {
+                drainingBackends.removeAll { $0.primary.id == backend.primary.id }
+            } else {
+                proxyAudit("old_stop_failed", nodeID: backend.nodeID)
+            }
         }
     }
 
     /// The visible 'clear proxy' action never silently deletes another
     /// application's system settings or node/subscription configurations.
     func clearProxy(interactive: Bool = false) async {
-        setResumeConnectionOnLaunch(false)
+        lastSwitchFailure = nil
         if running || child != nil || underlayChild != nil || adoptedPID != nil
             || HarborSystemProxy.hasBackup || connectionTransition || activationInProgress
-            || localGateway != nil || runtimeSupervisor.hasEngines
+            || localGateway != nil || runtimeSupervisor.hasEngines || hasMihomoRuntime || priorMihomoStage.exists
             || FileManager.default.fileExists(atPath: runtimeRecordURL.path)
             || FileManager.default.fileExists(atPath: legacyMigrationURL.path) {
             if await stop(interactive: interactive) {
-                resumeConnectionOnLaunch = false
-                autoManageSystemProxy = false
                 pruneRetiredProfiles(keeping: [])
                 persist()
             }
         } else {
-            autoManageSystemProxy = false
             pruneRetiredProfiles(keeping: [])
             persist()
             detail = "Harbor 当前没有启用代理；其他程序的系统代理设置未修改"
@@ -3182,6 +3698,7 @@ final class HarborProxyManager: ObservableObject {
         guard configurationLoaded, !busy, !connectionTransition, !shuttingDownConnection else { return }
         guard !isInUse(id) else { detail = "请先切换或关闭使用此节点的连接"; return }
         nodes.removeAll { $0.id == id }
+        markMihomoCatalogPending()
         if selectedID == id { selectedID = nodes.first?.id }
         probeResults.removeValue(forKey: id)
         nodeExitLocations.removeValue(forKey: id)
@@ -3198,7 +3715,7 @@ final class HarborProxyManager: ObservableObject {
 
     func isInUse(_ id: String) -> Bool {
         (running && (id == activeNodeID || (underlayPort != nil && id == vpnGateUnderlayNodeID)))
-            || drainingBackend?.nodeID == id || drainingBackend?.underlayID == id
+            || drainingBackends.contains { $0.nodeID == id || $0.underlayID == id }
     }
 
     /// Recheck HTTPS over the running route, independently of website tests.
@@ -3209,6 +3726,11 @@ final class HarborProxyManager: ObservableObject {
         publishConnection: Bool = true,
         cancellation: HarborLatencyCancellation? = nil
     ) async {
+        if hasMihomoRuntime {
+            await finishMihomoHealth(port: port, generation: generation, interactive: systemProxyInteractive,
+                                    cancellation: cancellation ?? HarborLatencyCancellation())
+            return
+        }
         let probeCancellation = cancellation ?? HarborLatencyCancellation()
         activeHealthCancellation = probeCancellation
         let epoch = connectionCoordinator.networkEpoch
@@ -3241,7 +3763,7 @@ final class HarborProxyManager: ObservableObject {
               networkOnline, !shuttingDownConnection, !Task.isCancelled else { return }
         lastActiveHealthCheckAt = .now
         guard coreProcessAlive else {
-            await handleUnexpectedXrayExit(pid: child?.processIdentifier ?? adoptedPID)
+            await handleUnexpectedLegacyExit(pid: child?.processIdentifier ?? adoptedPID)
             return
         }
         guard let activeNodeID, runningConfigMatches(activeNodeID, path: configPath) else {
@@ -3252,6 +3774,7 @@ final class HarborProxyManager: ObservableObject {
             detail = "代理内核已启动，但无法核对实际运行节点；请重新选择节点"
             if throughGateway {
                 connectionPhase = .degraded
+                await restoreFailedSystemProxy(port: port)
                 await localGateway?.suspendRouting(closeExisting: true)
                 scheduleGatewayRecovery(gatewayHealthPolicy.recordFailure(engineUnavailable: true))
             }
@@ -3274,17 +3797,21 @@ final class HarborProxyManager: ObservableObject {
             guard publishConnection else { return }
             if let activeNode, !isWarp { enqueueExitGeoRefresh(for: [activeNode]) }
             if !throughGateway, autoManageSystemProxy && !systemManaged {
-                await enableSystemProxy(interactive: systemProxyInteractive)
+                await setSystemProxyPreference(true)
             }
         } else {
             connectionPhase = .degraded
-            if throughGateway { scheduleGatewayRecovery(gatewayHealthPolicy.recordFailure()) }
             // Inbound identity and node selection remain committed; a probe
             // failure does not mean the Xray outbound changed to another node.
             status = isWarp ? "WARP 出口验证失败" : "代理仍在运行 · 连通性检查未通过"
             detail = isWarp
                 ? (warpReport?.reason ?? "WARP 真实出口验证失败，未接管系统代理")
-                : "当前代理未能完成 HTTPS 验证请求。可以重试网站检测或选择其他节点。"
+                : "当前代理未能完成 HTTPS 验证请求。可以重新测速或选择其他节点。"
+            if throughGateway {
+                let recovery = gatewayHealthPolicy.recordFailure()
+                if case .recover = recovery { await restoreFailedSystemProxy(port: port) }
+                scheduleGatewayRecovery(recovery)
+            }
             if isWarp && systemManaged && localGateway == nil {
                 do {
                     try await HarborSystemProxy.restore()
@@ -3298,36 +3825,8 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
-    /// Check website compatibility through the currently active outbound.
-    /// Deliberately separate from the basic 204 health check: a blocked
-    /// website is not equivalent to an unusable tunnel.
-    func checkActiveWebsites() async {
-        guard running, !checkingConnectivity, !websiteChecking, !connectionTransition,
-              !busy, !shuttingDownConnection, let port = localPort else {
-            detail = "请先连接并验证当前代理，再测试网站"
-            return
-        }
-        websiteChecking = true
-        let cancellation = HarborLatencyCancellation()
-        websiteCancellation = cancellation
-        websiteSummary = "正在检查网站首页…"
-        defer {
-            websiteChecking = false
-            websiteCancellation = nil
-        }
-        let generation = connectionGeneration
-        let activeID = activeNodeID
-        let report = await HarborMihomoLatencyTester.websiteReport(socksPort: port + 1, cancellation: cancellation)
-        guard running, generation == connectionGeneration, activeID == activeNodeID,
-              !cancellation.isCancelled else {
-            websiteSummary = "网站检测已取消，连接已改变"
-            return
-        }
-        websiteSummary = report
-    }
-
     func verify() async {
-        guard running, let port = localPort, !busy, !connectionTransition,
+        guard running, !mihomoWaitingForNode, let port = localPort, !busy, !connectionTransition,
               !shuttingDownConnection, !checkingConnectivity else { return }
         checkingConnectivity = true
         await HarborProbeScope.$priority.withValue(.health) {
@@ -3340,7 +3839,8 @@ final class HarborProxyManager: ObservableObject {
         let requestedNodes = nodes.filter { requested.contains($0.id) }
         let subscriptionIDs = Set(requestedNodes.map(\.subscriptionID).filter { !$0.isEmpty })
         let finalization: SubscriptionProbeFinalization?
-        if subscriptionIDs.count == 1, let subscriptionID = subscriptionIDs.first {
+        if subscriptionIDs.count == 1, let subscriptionID = subscriptionIDs.first,
+           !requestedNodes.contains(where: { $0.security.hasPrefix("vpngate-") }) {
             let group = nodes.filter { $0.subscriptionID == subscriptionID }
             let isFirstCompleteTest = Set(group.map(\.id)) == requested
                 && group.allSatisfy { proxyResultIsUntested($0.id) }
@@ -3356,6 +3856,109 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
+    func testTCP(_ id: String) async {
+        await runSingleProbe(id, title: "TCP 连通测试") { node, cancellation in
+            if node.protocolName == "openvpn", node.network != "tcp" { return "UDP 节点不适用 TCP 连通测试" }
+            guard let delay = await HarborNodeLatencyTester.measureTCP(node, cancellation: cancellation) else {
+                return "\(node.displayName) 的 TCP 端口未能连接"
+            }
+            return "\(node.displayName) · TCP \(delay) ms（本机直连入口，不代表代理可用）"
+        }
+    }
+
+    func testDownload(_ id: String) async {
+        await runSingleProbe(id, title: "下载测速") { node, cancellation in
+            let epoch = connectionCoordinator.networkEpoch
+            if (HarborIndependentWARP.isBuiltIn(node) && activePathUsesWARP) ||
+                (node.protocolName == "wireguard" && running && activeNode?.credential == node.credential) {
+                return "请断开正在使用同一套 WARP 或 WireGuard 凭据的连接后再测速"
+            }
+            var path: VPNGatePath?
+            var legacyWARP: HarborWARPProfile?
+            if node.protocolName == "openvpn" {
+                guard let selectedPath = preferredVPNGatePath else { return vpnGatePathUnavailable }
+                path = selectedPath
+                if let issue = selectedPath.issue(for: node) { return issue.title }
+            } else if HarborIndependentWARP.isBuiltIn(node), !HarborWARPWireGuardProfile.isImportedNode(node) {
+                guard let account = store.warpAccount, (try? account.validate()) != nil else {
+                    return "请先配置有效的 WARP MASQUE 凭据"
+                }
+                let endpoint = store.warpEndpoint ?? HarborWARPEndpoint(host: "162.159.198.2")
+                guard endpoint.isValid else { return "WARP MASQUE Endpoint 无效" }
+                legacyWARP = HarborWARPProfile(account: account, endpoint: endpoint)
+            } else if (try? HarborMihomoCatalog.outbound(for: node)) == nil {
+                return "Mihomo 不支持此节点的下载测速"
+            }
+            guard let batch = await HarborMihomoProbeBatch.start(nodes: [node], root: root,
+                cancellation: cancellation, underlay: path?.probeUnderlay ?? .direct,
+                legacyWARP: legacyWARP, exposeProxy: true) else {
+                return "下载测速的隔离入口未就绪"
+            }
+            let measurement: Result<HarborProxyDownload.Sample, any Error>
+            if let port = batch.proxyPort {
+                measurement = await measureDownload(port: port, seconds: path == nil ? 20 : 45, cancellation: cancellation)
+            } else {
+                measurement = .failure(HarborProxyError.invalid("下载测速的隔离端口未就绪"))
+            }
+            guard await batch.close() else { return "下载测速资源仍在清理" }
+            guard epoch == connectionCoordinator.networkEpoch, !cancellation.isCancelled, !Task.isCancelled,
+                  nodes.first(where: { $0.id == node.id })?.endpointSignature == node.endpointSignature,
+                  node.protocolName != "openvpn" || preferredVPNGatePath?.id == path?.id else {
+                return "网络或配置已变化，本次下载结果已作废"
+            }
+            switch measurement {
+            case .success(let sample):
+                downloadResults[node.id] = .init(mebibytesPerSecond: sample.mebibytesPerSecond,
+                    endpointSignature: node.endpointSignature, pathID: path?.id ?? legacyWARP?.routeID,
+                    sampleBytes: sample.bytes)
+                persist()
+                let rate = sample.mebibytesPerSecond.formatted(.number.precision(.fractionLength(2)))
+                let size = sample.isComplete ? "" : " · 部分样本 \(sample.bytes / 1024) KiB"
+                return "\(node.displayName) · 下载 \(rate) MiB/s" + size
+            case .failure(let error):
+                return "\(node.displayName) · " + error.localizedDescription
+            }
+        }
+    }
+
+    private func runSingleProbe(_ id: String, title: String,
+                                probe: (HarborProxyNode, HarborLatencyCancellation) async -> String) async {
+        guard configurationLoaded, !latencyTesting, !busy, !shuttingDownConnection,
+              let node = nodes.first(where: { $0.id == id }) else { return }
+        let cancellation = HarborLatencyCancellation()
+        latencyCancellation = cancellation
+        latencyTesting = true
+        latencyBatchIDs = [id]
+        latencyTestingIDs = [id]
+        latencyCompleted = 0
+        latencyTotal = 1
+        latencySummary = "正在进行\(title)"
+        defer {
+            latencyCancellation = nil
+            latencyTesting = false
+            latencyStopping = false
+            latencyBatchIDs = []
+            latencyTestingIDs = []
+        }
+        let summary = await probe(node, cancellation)
+        latencyCompleted = cancellation.isCancelled || Task.isCancelled ? 0 : 1
+        latencySummary = latencyCompleted == 0 ? "\(title)已取消" : summary
+    }
+
+    private func measureDownload(port: Int, seconds: Int, cancellation: HarborLatencyCancellation)
+        async -> Result<HarborProxyDownload.Sample, any Error> {
+        guard let lease = await HarborProbeBudget.requests.acquire(cancellation) else {
+            return .failure(HarborProxyError.invalid("下载测速资源暂不可用"))
+        }
+        let result: Result<HarborProxyDownload.Sample, any Error>
+        do {
+            result = .success(try await HarborProxyDownload.measure(port: port, seconds: seconds,
+                cancelled: { cancellation.isCancelled }))
+        } catch { result = .failure(error) }
+        await HarborProbeBudget.requests.release(lease)
+        return result
+    }
+
     private func proxyResultIsUntested(_ id: String) -> Bool {
         probeResults[id]?.realTested != true
     }
@@ -3363,7 +3966,7 @@ final class HarborProxyManager: ObservableObject {
     /// Failed results expire quickly and are retried when the app becomes
     /// active or wakes. Successful nodes are never swept on a timer.
     private func retryDueFailedNodes() async {
-        guard bootstrapped, !busy, !latencyTesting, coreInstalled else { return }
+        guard bootstrapped, !busy, !latencyTesting, mihomoInstalled else { return }
         // Retest only the currently active node. Waking the laptop or
         // foregrounding the app must not launch a full failed-subscription sweep.
         guard let id = activeNodeID,
@@ -3384,21 +3987,30 @@ final class HarborProxyManager: ObservableObject {
     }
 
     private func testLatency(
-        _ ids: [String], finalization: SubscriptionProbeFinalization? = nil
+        _ ids: [String], finalization: SubscriptionProbeFinalization? = nil, nativeOnly: Bool = false
     ) async {
         guard configurationLoaded, !latencyTesting, !busy, !connectionTransition, !shuttingDownConnection else { return }
-        let requested = Set(ids)
-        let candidates = nodes.filter {
-            requested.contains($0.id) && !HarborIndependentWARP.isBuiltIn($0)
+        let relayPath = preferredVPNGatePath
+        let measurementEpoch = connectionCoordinator.networkEpoch
+        let ordinaryTarget = ordinaryProbeTarget
+        let indexed = Dictionary(nodes.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var seen = Set<String>()
+        let candidates = ids.compactMap { id -> HarborProxyNode? in
+            guard seen.insert(id).inserted, let node = indexed[id],
+                  !nativeOnly || HarborMihomoCatalog.permitsAutomaticProbes(protocolName: node.protocolName) else { return nil }
+            return node
         }
-        let targets = candidates.filter(availableCores()).enumerated().sorted { lhs, rhs in
+        let hasCore = availableCores()
+        let canTestRelays = mihomoInstalled
+        let supported = candidates.filter { $0.protocolName == "openvpn" ? canTestRelays : hasCore($0) }
+        let targets = supported.enumerated().sorted { lhs, rhs in
             let first = probeResults[lhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
             let second = probeResults[rhs.element.id]?.effectiveRealCheckedAt ?? .distantPast
             return first == second ? lhs.offset < rhs.offset : first < second
         }.map(\.element)
         let untested = candidates.count - targets.count
         guard !targets.isEmpty else {
-            if untested > 0 { latencySummary = "缺少代理内核，所选节点未测试" }
+            if untested > 0 { latencySummary = "所选节点暂不能使用 Mihomo 测速" }
             return
         }
         latencyTesting = true
@@ -3407,12 +4019,15 @@ final class HarborProxyManager: ObservableObject {
         latencyTotal = targets.count
         let cancellation = HarborLatencyCancellation()
         latencyCancellation = cancellation
+        automaticLatencyRunning = nativeOnly
         latencySummary = "正在准备测试 \(targets.count) 个连接配置"
         let relayCount = targets.filter { $0.protocolName == "openvpn" }.count
-        let relayParallelism = HarborProxyLatencyPolicy.openVPNParallelCount(
-            processors: ProcessInfo.processInfo.activeProcessorCount, physicalMemory: ProcessInfo.processInfo.physicalMemory)
+        let limits = probeLimits
+        let relayParallelism = min(limits.vpnGateParallelism, HarborProxyLatencyPolicy.openVPNParallelCount(
+            processors: ProcessInfo.processInfo.activeProcessorCount, physicalMemory: ProcessInfo.processInfo.physicalMemory))
         let budget = relayCount == 0 ? HarborProxyLatencyPolicy.batchDeadlineSeconds
             : HarborProxyLatencyPolicy.vpnGateBatchDeadlineSeconds(nodeCount: relayCount, parallelCount: relayParallelism)
+        let relayTimeout = limits.vpnGateTimeout * 1_000
         let timer = Task {
             do { try await Task.sleep(for: .seconds(budget)) } catch { return }
             if latencyCancellation === cancellation {
@@ -3425,6 +4040,7 @@ final class HarborProxyManager: ObservableObject {
             timer.cancel()
             latencyTesting = false
             latencyStopping = false
+            automaticLatencyRunning = false
             latencyBatchIDs = []
             latencyCurrentID = nil
             latencyTestingIDs = []
@@ -3433,142 +4049,211 @@ final class HarborProxyManager: ObservableObject {
         }
 
         let root = root
-        let ordinary = targets.filter { $0.protocolName != "openvpn" }
+        let ordinary = targets.filter { $0.protocolName != "openvpn" && !HarborIndependentWARP.isBuiltIn($0) }
+        let warpTargets = targets.filter(HarborIndependentWARP.isBuiltIn)
+        if mihomoState?.ready == true, !connectionTransition {
+            // On relaunch the UI has no in-memory catalog mapping yet.
+            // Reconcile once, never infer a loaded node from its ID alone.
+            if ordinary.contains(where: { mihomoCatalogSignatures[$0.id] != $0.endpointSignature }),
+               !activationInProgress, !cancellation.isCancelled {
+                _ = try? await synchronizeMihomoCatalog()
+            }
+        }
+        let native = ordinary.filter { mihomoState?.ready == true &&
+            mihomoCatalogSignatures[$0.id] == $0.endpointSignature }
+        let nativeIDs = Set(native.map(\.id))
+        let isolatedNative = ordinary.filter {
+            !nativeIDs.contains($0.id) && mihomoInstalled && (try? HarborMihomoCatalog.outbound(for: $0)) != nil
+        }
         let relays = targets.filter { $0.protocolName == "openvpn" }
-        let wave = HarborProxyLatencyPolicy.realPingBatchSize
         var available = 0
         var unavailable = 0
+        var skipped = 0
         var lastFailure: String?
         func save(_ node: HarborProxyNode, _ report: HarborNodeDelayReport,
-                  routeID: String?, endpoint: HarborWARPEndpoint? = nil) {
+                  routeID: String?) {
             guard !cancellation.isCancelled, !Task.isCancelled,
-                  let current = nodes.first(where: { $0.id == node.id }),
+                  connectionCoordinator.networkEpoch == measurementEpoch else { return }
+            if node.protocolName == "openvpn", preferredVPNGatePath?.id != relayPath?.id {
+                lastFailure = "VPN Gate 测速路线已变化"
+                cancelLatencyTests()
+                return
+            }
+            guard let current = nodes.first(where: { $0.id == node.id }),
                   current.endpointSignature == node.endpointSignature else { return }
+            latencyCompleted += 1
+            if let failure = report.failure { lastFailure = failure }
+            guard report.performed else {
+                skipped += 1
+                return
+            }
             let previous = probeResults[node.id]
-            let sameRoute = previous?.probeRouteID == routeID && previous?.isStale() == false
-            let failures = report.milliseconds == nil ? (sameRoute ? previous?.consecutiveRealFailures ?? 0 : 0) + 1 : 0
-            let result = HarborProxyProbeResult(
+            let sameRoute = previous?.probeRouteID == routeID &&
+                (previous?.effectiveRealCheckedAt ?? .distantPast) >= probeNetworkChangedAt
+            let countsAsFailure = report.milliseconds == nil && report.vpnGateMeasurement?.firstResponseMilliseconds == nil
+                && report.issue?.countsAsNetworkFailure != false
+            let sameTarget = node.protocolName == "openvpn" || previous?.measurementTarget == ordinaryTarget.absoluteString
+            let priorFailures = sameRoute && sameTarget ? (previous?.consecutiveRealFailures ?? 0) : 0
+            let failures = countsAsFailure ? min(max(0, priorFailures), 4) + 1 : 0
+            var result = HarborProxyProbeResult(
                 milliseconds: report.milliseconds, checkedAt: .now,
                 realTested: true, realFailureReason: report.failure,
                 consecutiveRealFailures: failures, probeRouteID: routeID)
-            probeResults[node.id] = result
-            if let endpoint, result.succeeded {
-                if store.warpProbeEndpoints == nil { store.warpProbeEndpoints = [:] }
-                store.warpProbeEndpoints?[node.id] = endpoint
+            result.coldStartMilliseconds = report.coldStartMilliseconds
+            result.vpnGateMeasurement = report.vpnGateMeasurement
+            result.issue = report.issue
+            if node.protocolName != "openvpn" { result.measurementTarget = ordinaryTarget.absoluteString }
+            result.lastSuccessfulAt = report.milliseconds != nil || report.vpnGateMeasurement?.firstResponseMilliseconds != nil
+                ? result.checkedAt : (sameRoute && sameTarget ? previous?.lastSuccessfulAt : nil)
+            if node.security.hasPrefix("vpngate-"), let routeID, routeID.hasPrefix("underlay:") {
+                store.lastVPNGateUnderlayProbeRouteID = routeID
             }
-            latencyCompleted += 1
-            if result.succeeded { available += 1 }
+            probeResults[node.id] = result
+            if result.isUsable() { available += 1 }
             if result.isConfirmedUnavailable { unavailable += 1 }
-            if let failure = report.failure { lastFailure = failure }
         }
 
-        for start in stride(from: 0, to: ordinary.count, by: wave) {
-            guard !cancellation.isCancelled, !Task.isCancelled else { break }
-            let group = Array(ordinary[start..<min(start + wave, ordinary.count)])
-            latencySummary = "正在测速：\(latencyCompleted)/\(latencyTotal)"
-            let shared = await HarborNodeLatencyTester.startRealBatch(nodes: group, root: root, cancellation: cancellation)
-            await runLatencyPass(group, limit: shared == nil ? HarborProxyLatencyPolicy.standaloneParallelCount
-                                 : HarborProxyLatencyPolicy.parallelCount, cancellation: cancellation) { node in
-                if let shared, shared.hasRunningEngine { return await shared.measure(node: node) }
-                return await HarborNodeLatencyTester.measure(node: node, root: root, cancellation: cancellation)
+        if !native.isEmpty, !cancellation.isCancelled {
+            latencySummary = "正在使用常驻核心并发测速"
+            let available = HarborProxyLatencyPolicy.probeRequestLimit - HarborProxySharedProbeBudget.reservedForHealth
+            await runLatencyPass(native, limit: min(limits.ordinaryParallelism, available), cancellation: cancellation) { node in
+                let request = Task {
+                    try await HarborProxyAgentClient.shared.delayMihomo(id: node.id,
+                        timeoutMilliseconds: limits.ordinaryTimeout * 1000, endpointSignature: node.endpointSignature,
+                        target: ordinaryTarget)
+                }
+                let observer = cancellation.observe { request.cancel() }
+                defer { if let observer { cancellation.removeObserver(observer) } }
+                do {
+                    let delay = try await request.value
+                    return .succeeded(delay)
+                } catch HarborProxyAgentClient.Failure.remote("PROBE_TARGET_FAILED") {
+                    return .failed("测试站点超时或代理握手失败")
+                } catch HarborProxyAgentClient.Failure.remote("PROBE_UNEXPECTED_STATUS") {
+                    var report = HarborNodeDelayReport.failed(HarborProxyProbeIssue.unexpectedStatus.title)
+                    report.issue = .unexpectedStatus
+                    return report
+                } catch let error as HarborProxyAgentClient.Failure {
+                    return .skipped(error.localizedDescription)
+                } catch {
+                    return .skipped("测速接口未响应")
+                }
             } finish: { node, result in
-                save(node, result, routeID: nil)
+                // A concurrent Provider change must not attribute a probe
+                // result to another endpoint with the same ID.
+                let outcome: HarborNodeDelayReport = mihomoCatalogSignatures[node.id] == node.endpointSignature
+                    ? result : .skipped("内核节点目录变化，本次测速已作废")
+                save(node, outcome, routeID: nil)
             }
-            await shared?.close()
+        }
+        let ordinaryBatchSize = HarborMihomoProbeConfiguration.ordinaryBatchLimit
+        for start in stride(from: 0, to: isolatedNative.count, by: ordinaryBatchSize) {
+            guard !cancellation.isCancelled, !Task.isCancelled else { break }
+            let group = Array(isolatedNative[start..<min(start + ordinaryBatchSize, isolatedNative.count)])
+            latencySummary = "正在使用隔离 Mihomo 测速（不改变当前代理）"
+            guard let batch = await HarborMihomoProbeBatch.start(nodes: group, root: root,
+                cancellation: cancellation) else {
+                lastFailure = "隔离测速核心未就绪，保留原测速结果"
+                break
+            }
+            await runLatencyPass(group, limit: limits.ordinaryParallelism, cancellation: cancellation) { node in
+                await batch.measure(node, timeoutMilliseconds: limits.ordinaryTimeout * 1000, target: ordinaryTarget)
+            } finish: { node, report in
+                save(node, report, routeID: nil)
+            }
+            guard await batch.close() else {
+                lastFailure = "隔离测速资源尚未完全回收"
+                break
+            }
+        }
+
+        for node in warpTargets where !cancellation.isCancelled && !Task.isCancelled {
+            if activeNodeID == node.id, running, let port = localPort {
+                let generation = connectionGeneration
+                let result = await HarborNodeLatencyTester.measureHTTP(httpPort: port, cancellation: cancellation,
+                    target: ordinaryTarget)
+                if generation == connectionGeneration, activeNodeID == node.id { save(node, result, routeID: nil) }
+                continue
+            }
+            if activePathUsesWARP {
+                lastFailure = "当前 VPN Gate 链路已使用 WARP，保留原连接"
+                continue
+            }
+            let legacy: HarborWARPProfile?
+            if HarborWARPWireGuardProfile.isImportedNode(node) {
+                legacy = nil
+            } else if let account = store.warpAccount, let endpoint = store.warpEndpoint,
+                      endpoint.isValid, (try? account.validate()) != nil {
+                legacy = HarborWARPProfile(account: account, endpoint: endpoint)
+            } else {
+                lastFailure = "WARP 尚未配置；未自动注册或扫描"
+                continue
+            }
+            latencySummary = "正在隔离测试 WARP"
+            guard let batch = await HarborMihomoProbeBatch.start(nodes: [node], root: root,
+                cancellation: cancellation, legacyWARP: legacy) else {
+                lastFailure = "WARP 隔离测速核心未就绪"
+                continue
+            }
+            let route = legacy?.routeID ?? "wireguard:" + node.endpointSignature
+            await runLatencyPass([node], limit: 1, cancellation: cancellation) { node in
+                await batch.measure(node, target: ordinaryTarget)
+            } finish: { node, report in
+                save(node, report, routeID: route)
+            }
+            if !(await batch.close()) { lastFailure = "WARP 测速资源尚未完全回收" }
         }
 
         if !relays.isEmpty, !cancellation.isCancelled, !Task.isCancelled {
-            let count = relayParallelism
-            var pending = Set(relays.map(\.id))
-            var failures: [String: (HarborNodeDelayReport, String)] = [:]
-            var warpPrepared = false
-            latencySummary = "正在准备 VPN Gate 独立筛选通道"
-            do {
-                let tunnel = try await prepareIndependentVPNGateTunnel(cancellation: cancellation)
-                let profile = tunnel.profile
-                let ranked = await HarborVPNGatePortScanner.rank(
-                    relays, socksPort: tunnel.socksPort, cancellation: cancellation)
-                await tunnel.close()
-                warpPrepared = true
-                latencySummary = "正在通过独立通道验证 VPN Gate 家宽候选"
-                await runLatencyPass(ranked, limit: count, cancellation: cancellation) { node in
-                    await HarborMihomoLatencyTester.measure(node: node, root: root,
-                        cancellation: cancellation, warpProfile: profile)
-                } finish: { node, report in
-                    if report.milliseconds != nil {
-                        pending.remove(node.id)
-                        save(node, report, routeID: profile.routeID, endpoint: profile.endpoint)
-                    } else { failures[node.id] = (report, profile.routeID) }
-                }
-                proxyAudit("vpngate_warp_pass", note: "total=\(relays.count) passed=\(relays.count - pending.count)")
-            } catch {
-                proxyAudit("vpngate_warp_unavailable", note: "cancelled=\(cancellation.isCancelled)")
-            }
-
-            if let underlay = workingVPNGateUnderlay, !pending.isEmpty, !cancellation.isCancelled,
-               await HarborMihomoLatencyTester.underlayReady(socksPort: underlay.socksPort, cancellation: cancellation),
-               workingVPNGateUnderlay?.routeID == underlay.routeID {
-                latencySummary = "正在通过当前代理复测 VPN Gate"
-                let retry = relays.filter { pending.contains($0.id) }
-                await runLatencyPass(retry, limit: count, cancellation: cancellation) { node in
-                    await HarborMihomoLatencyTester.measure(node: node, root: root, cancellation: cancellation,
-                                                           underlaySocksPort: underlay.socksPort, seconds: 28)
-                } finish: { node, report in
-                    if report.milliseconds != nil {
-                        pending.remove(node.id)
-                        save(node, report, routeID: underlay.routeID)
-                    } else if failures[node.id] == nil { failures[node.id] = (report, underlay.routeID) }
-                }
-            }
-
-            if !pending.isEmpty, !cancellation.isCancelled, !Task.isCancelled {
-                latencySummary = "正在用本机网络复测剩余 VPN Gate 节点"
-                let retry = relays.filter { pending.contains($0.id) }
-                let ranked = await HarborVPNGatePortScanner.rank(retry, socksPort: nil, cancellation: cancellation)
-                // TCP preflight ranks candidates only. It is not evidence of
-                // an OpenVPN failure and cannot exclude a real HTTPS test.
-                await runLatencyPass(ranked, limit: count, cancellation: cancellation) { node in
-                    await HarborMihomoLatencyTester.measure(node: node, root: root,
-                                                           cancellation: cancellation, seconds: 12)
-                } finish: { node, report in
-                    if report.milliseconds != nil {
-                        pending.remove(node.id)
-                        save(node, report, routeID: "direct")
-                    } else if failures[node.id] == nil { failures[node.id] = (report, "direct") }
-                }
-            }
-            if !cancellation.isCancelled, !Task.isCancelled {
-                for node in relays where pending.contains(node.id) {
-                    guard let (report, routeID) = failures[node.id] else { continue }
-                    let reason = (report.failure ?? "节点验证失败") +
-                        (warpPrepared ? "" : "；独立通道暂不可用")
-                    // Failure of an alternative path does not disprove a
-                    // previously verified WARP route when WARP itself is down.
-                    if !warpPrepared, var previous = probeResults[node.id],
-                       previous.succeeded, previous.probeRouteID?.hasPrefix("warp:") == true {
-                        // Retain the historical latency, but make it ineligible
-                        // as a currently verified success until WARP is retested.
-                        previous.realTested = false
-                        previous.realFailureReason = reason
-                        previous.consecutiveRealFailures = 0
-                        probeResults[node.id] = previous
-                        latencyCompleted += 1
-                        lastFailure = reason
-                        continue
+            if let path = relayPath {
+                latencySummary = path.base == nil ? "正在直连测试 VPN Gate" : "正在通过当前节点测试 VPN Gate"
+                let valid = relays.filter { node in
+                    let compatible = (try? HarborNativeOpenVPN.outbound(for: node, name: "check", allowLegacyDefaults: true)) != nil
+                    if let issue = compatible ? path.issue(for: node) : .incompatibleConfiguration {
+                        var report = HarborNodeDelayReport.failed(issue.title)
+                        report.issue = issue
+                        save(node, report, routeID: path.id)
+                        return false
                     }
-                    save(node, .failed(reason), routeID: routeID)
+                    return true
                 }
+                let underlay = path.probeUnderlay
+                let batchSize = HarborMihomoProbeConfiguration.batchLimit
+                for start in stride(from: 0, to: valid.count, by: batchSize) {
+                    guard !cancellation.isCancelled, !Task.isCancelled else { break }
+                    let group = Array(valid[start..<min(start + batchSize, valid.count)])
+                    guard let batch = await HarborMihomoProbeBatch.start(nodes: group, root: root,
+                        cancellation: cancellation, underlay: underlay) else {
+                        lastFailure = "VPN Gate 隔离测速核心未就绪，未将节点标记为失败"
+                        break
+                    }
+                    await runLatencyPass(group, limit: relayParallelism, cancellation: cancellation) { node in
+                        await batch.measure(node, timeoutMilliseconds: relayTimeout)
+                    } finish: { node, report in
+                        save(node, report, routeID: path.id)
+                    }
+                    guard await batch.close() else {
+                        lastFailure = "隔离测速进程或文件尚未完全回收，已停止后续批次"
+                        break
+                    }
+                }
+            } else {
+                lastFailure = vpnGatePathUnavailable
+                latencySummary = vpnGatePathUnavailable
             }
-            proxyAudit("vpngate_probe_summary", note: "total=\(relays.count) remaining=\(pending.count) completed=\(latencyCompleted) cancelled=\(cancellation.isCancelled)")
+            proxyAudit("vpngate_probe_summary", note: "total=\(relays.count) completed=\(latencyCompleted) cancelled=\(cancellation.isCancelled)")
         }
 
-        if let finalization, !cancellation.isCancelled, !Task.isCancelled, latencyCompleted == latencyTotal {
+        if let finalization, !cancellation.isCancelled, !Task.isCancelled,
+           skipped == 0, latencyCompleted == latencyTotal {
             finalizeSubscriptionProbes(finalization)
         }
         if cancellation.isCancelled || Task.isCancelled {
             latencySummary = "测速已结束：完成 \(latencyCompleted)/\(latencyTotal)；未完成的节点保留上次结果"
+            if let lastFailure { latencySummary += "；" + lastFailure }
         } else {
-            latencySummary = "测速完成：通过 \(available)，待复测 \(latencyCompleted - available - unavailable)，不可用 \(unavailable)"
+            latencySummary = "测速完成：通过 \(available)，待复测 \(latencyCompleted - available - unavailable - skipped)，不可用 \(unavailable)"
+            if skipped > 0 { latencySummary += "，未测试 \(skipped)" }
             if untested > 0 { latencySummary += "；\(untested) 个配置缺少内核，未测试" }
             if let lastFailure { latencySummary += "；" + lastFailure }
         }
@@ -3634,7 +4319,7 @@ final class HarborProxyManager: ObservableObject {
         enqueueExitGeoRefresh(for: candidates)
     }
 
-    /// Exit discovery has its own queue and Xray process.
+    /// Exit discovery uses a separate queue and isolated probe sessions.
     private func enqueueExitGeoRefresh(for candidates: [HarborProxyNode]) {
         guard !shuttingDownConnection, !exitGeoCleaningUp else { return }
         let now = Date.now
@@ -3718,26 +4403,10 @@ final class HarborProxyManager: ObservableObject {
                 ? localPort.map { $0 + 1 } : nil
             let liveGeneration = connectionGeneration
             let activeRoute = currentVPNGateRouteID
-            let batch: HarborRealDelayBatch?
-            if livePort == nil && due.contains(where: { $0.protocolName != "openvpn" }) {
-                batch = await HarborNodeLatencyTester.startRealBatch(
-                    nodes: due.filter { $0.protocolName != "openvpn" },
-                    root: root, cancellation: cancellation
-                )
-            } else {
-                batch = nil
-            }
-            guard exitGeoBatchGeneration == generation, !Task.isCancelled else {
-                cancellation.cancel()
-                await batch?.close()
-                return
-            }
             let geoRoot = root
-            let warpProfiles = Dictionary(uniqueKeysWithValues: due.compactMap { node in
-                warpProfile(for: node).map { (node.id, $0) }
-            })
-            let underlay = workingVPNGateUnderlay
-            let probeRoutes = probeResults
+            let relayPath = preferredVPNGatePath
+            let missingRelayPath = vpnGatePathUnavailable
+            let activeWireGuardCredential = running && activeNode?.protocolName == "wireguard" ? activeNode?.credential : nil
             let inspect: @Sendable (HarborProxyNode) async
                 -> (HarborProxyNode, HarborNodeExitGeoReport, String?) = { node in
                 if let livePort {
@@ -3745,21 +4414,40 @@ final class HarborProxyManager: ObservableObject {
                         socksPort: livePort, cancellation: cancellation)), activeRoute)
                 }
                 if node.protocolName == "openvpn" {
-                    let routeID = probeRoutes[node.id]?.probeRouteID
-                    let base = routeID == "direct" ? nil : underlay
-                    let warp = base == nil && routeID != "direct" ? warpProfiles[node.id] : nil
-                    let attempt = await HarborMihomoLatencyTester.exitLocationReport(
-                        node: node, root: geoRoot, cancellation: cancellation,
-                        underlaySocksPort: base?.socksPort, warpProfile: warp)
-                    if attempt.location == nil, (base != nil || warp != nil), !cancellation.isCancelled {
-                        return (node, await HarborMihomoLatencyTester.exitLocationReport(
-                            node: node, root: geoRoot, cancellation: cancellation), "direct")
+                    guard let relayPath else { return (node, .notStarted(missingRelayPath), nil) }
+                    if let issue = relayPath.issue(for: node) { return (node, .notStarted(issue.title), relayPath.id) }
+                    let underlay = relayPath.probeUnderlay
+                    guard let isolated = await HarborMihomoProbeBatch.start(nodes: [node], root: geoRoot,
+                        cancellation: cancellation, underlay: underlay, exposeProxy: true) else {
+                        return (node, .notStarted("VPN Gate 隔离出口入口未就绪"), relayPath.id)
                     }
-                    return (node, attempt, base?.routeID ?? warp?.routeID ?? "direct")
+                    let location: HarborProxyIPLocation?
+                    if let port = isolated.proxyPort {
+                        location = await HarborNodeGeoIPResolver.exitLocation(socksPort: port, cancellation: cancellation)
+                    } else { location = nil }
+                    await isolated.close()
+                    return (node, .probed(location), relayPath.id)
                 }
-                return (node, await HarborNodeLatencyTester.probeExitLocation(
-                    node: node, root: geoRoot, cancellation: cancellation, batch: batch), nil)
+                if node.protocolName == "wireguard", node.credential == activeWireGuardCredential {
+                    return (node, .notStarted("当前链路正在使用这套 WireGuard 配置"), nil)
+                }
+                guard (try? HarborMihomoCatalog.outbound(for: node)) != nil else {
+                    return (node, .notStarted("Mihomo 不支持此节点的出口识别"), nil)
+                }
+                guard let isolated = await HarborMihomoProbeBatch.start(nodes: [node], root: geoRoot,
+                    cancellation: cancellation, exposeProxy: true) else {
+                    return (node, .notStarted("地区识别的隔离代理入口未就绪"), nil)
+                }
+                let location: HarborProxyIPLocation?
+                if let port = isolated.proxyPort {
+                    location = await HarborNodeGeoIPResolver.exitLocation(socksPort: port, cancellation: cancellation)
+                } else {
+                    location = nil
+                }
+                await isolated.close()
+                return (node, .probed(location), nil)
             }
+
             var queue = HarborProxyLatencyQueue(
                 count: due.count, limit: HarborProxyGeoIPPolicy.exitParallelCount
             )
@@ -3828,7 +4516,6 @@ final class HarborProxyManager: ObservableObject {
             if Task.isCancelled || exitGeoBatchGeneration != generation {
                 cancellation.cancel()
             }
-            await batch?.close()
             exitGeoInFlightIDs.removeAll()
         }
         guard exitGeoBatchGeneration == generation, !Task.isCancelled else { return }
@@ -3961,146 +4648,125 @@ final class HarborProxyManager: ObservableObject {
         cancellation.cancel()
     }
 
-    func enableSystemProxy(interactive: Bool = false) async {
-        guard !connectionTransition, !shuttingDownConnection else { return }
-        connectionTransition = true
-        defer { connectionTransition = false }
-        await applySystemProxy(interactive: interactive)
+    var canSetSystemProxyPreference: Bool {
+        configurationLoaded && !busy && !bootstrapping && !quittingApplication && !connectionTransition &&
+            !activationInProgress && !shuttingDownConnection
     }
 
-    private func applySystemProxy(interactive: Bool, policy: RoutingPolicy? = nil,
-                                  reconfigure: Bool = false) async {
-        guard running, healthy, let localPort else { detail = "请先连接并验证当前节点"; return }
-        if !reconfigure && systemManaged && HarborSystemProxy.isOwned() { return }
+    func setSystemProxyPreference(_ enabled: Bool) async {
+        guard canSetSystemProxyPreference else { return }
+        guard enabled else {
+            await clearSystemProxy()
+            return
+        }
+        connectionTransition = true
+        systemProxyChanging = true
+        defer {
+            connectionTransition = false
+            systemProxyChanging = false
+        }
+        systemProxyChangeError = nil
+        autoManageSystemProxy = true
+        persist()
+        if mihomoState?.selectedID != nil || healthy {
+            await applySystemProxy()
+        }
+    }
+
+    private func applySystemProxy(policy: RoutingPolicy? = nil) async {
+        guard autoManageSystemProxy, running, let localPort,
+              (mihomoState.map { $0.ready && $0.httpPort == localPort && $0.selectedID != nil } ?? healthy)
+        else { detail = "请先启动代理并确认本地监听入口就绪"; return }
+        if systemManaged && HarborSystemProxy.isOwned() { return }
         let generation = connectionGeneration
         let rules: RoutingPolicy
         if let policy = policy ?? activePolicy { rules = policy }
-        else { rules = await RoutingPolicy.read(ruleMode: routingRules, forcedDomains: forcedProxyDomains) }
+        else { rules = await desiredRoutingPolicy() }
         guard generation == connectionGeneration, !shuttingDownConnection else { return }
         do {
-            try await HarborSystemProxy.enable(port: localPort, forcedProxyDomains: rules.forcedDomains,
-                                               automaticBypass: rules.localHosts)
+            let conflicts = try await HarborSystemProxy.enable(port: localPort, forcedProxyDomains: rules.forcedDomains,
+                automaticBypass: rules.localHosts, residentRouting: hasMihomoRuntime)
+            systemBypassSyncFailed = false
+            showSystemRoutingConflicts(conflicts)
             for _ in 0..<10 where !HarborSystemProxy.isOwned() {
                 do { try await Task.sleep(for: .milliseconds(60)) } catch { break }
             }
             guard generation == connectionGeneration else { return }
             systemManaged = HarborSystemProxy.isOwned()
-            if systemManaged {
-                autoManageSystemProxy = true
-                persist()
-            }
+            systemProxyChangeError = systemManaged ? nil : "当前网络未采用 Harbor 系统代理"
             detail = systemManaged ? "已接管 macOS 系统代理" : "本地节点已连接，但当前网络未采用 Harbor 系统代理"
         } catch {
             systemManaged = false
+            systemProxyChangeError = error.localizedDescription
             detail = "本地节点已连接，但系统代理未接管：" + error.localizedDescription
         }
         refreshSystemProxyState()
     }
 
+    private func showSystemRoutingConflicts(_ domains: [String]) {
+        let listed = domains.prefix(3).joined(separator: "、")
+        let suffix = domains.count > 3 ? "等 \(domains.count) 项" : ""
+        let warning = domains.isEmpty ? nil : "macOS 代理例外优先，\(listed)\(suffix)的部分请求可能直连。"
+        if systemRoutingWarning != warning { systemRoutingWarning = warning }
+    }
+
     func clearSystemProxy() async {
         guard !connectionTransition, !shuttingDownConnection else { return }
         connectionTransition = true
-        defer { connectionTransition = false }
+        systemProxyChanging = true
+        defer {
+            connectionTransition = false
+            systemProxyChanging = false
+        }
         do {
             try await HarborSystemProxy.restore()
             if let migrationGateway, await migrationGateway.stop() { self.migrationGateway = nil }
             systemManaged = false
             autoManageSystemProxy = false
+            systemProxyChangeError = nil
             persist()
             detail = "原系统代理设置已恢复"
-        } catch { detail = error.localizedDescription }
-        refreshSystemProxyState()
+        } catch {
+            systemProxyChangeError = error.localizedDescription
+            detail = error.localizedDescription
+        }
+        refreshSystemProxyState(synchronizeOwnership: true)
     }
 
-    /// Quitting the UI is not an explicit disconnect. When the user has
-    /// opted to resume the connection, leave the resident route and system
-    /// settings intact; the agent takes over health/recovery after XPC closes.
-    /// Legacy in-process connections and opted-out sessions retain stop-on-quit.
-    func prepareForApplicationQuit() async {
-        guard localGateway != nil, resumeConnectionOnLaunch else {
-            _ = await stop(interactive: false)
-            return
-        }
-        shuttingDownConnection = true
-        cancelGatewayRecovery(reset: true)
-        connectionCoordinator.beginStop()
-        activeHealthCancellation?.cancel()
-        activationPreflightCancellation?.cancel()
-        vpnGateDownloadCancellation?.cancel()
-        warpRegistrationTask?.cancel()
-        warpDiscoveryPool.invalidate()
-        cancelActiveExitClassification()
-        cancelLatencyTests()
-        cancelAllExitGeoWork()
-        websiteCancellation?.cancel()
+    func prepareForApplicationQuit() async -> Bool {
+        quittingApplication = true
+        subscriptionRefreshTimer?.cancel()
+        subscriptionRefreshTimer = nil
+        automaticLatencyTimer?.cancel()
+        automaticLatencyTimer = nil
         geoRefreshTask?.cancel()
-        livenessTask?.cancel()
-        healthTask?.cancel()
-        // Do not block UI termination indefinitely, or send a stop command
-        // to a route whose commit acknowledgement may still be in flight.
-        let deadline = ContinuousClock.now + .seconds(8)
-        while (activationInProgress || connectionTransition || latencyTesting || exitGeoCleaningUp || websiteChecking),
-              ContinuousClock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(50))
+        let released = await stop()
+        if released {
+            HarborProxyAgentClient.shared.disconnect()
+        } else {
+            quittingApplication = false
+            scheduleSubscriptionRefresh()
+            scheduleAutomaticLatency(backoff: 60)
         }
-        // Delegate only the remaining explicitly allowed alternatives, bound
-        // to the current live route. A failed handoff never authorizes a
-        // wider selection. No standby engine is launched at quit.
-        if !activationInProgress, !connectionTransition, let grant = detachedFallbackGrant() {
-            _ = try? await HarborProxyAgentClient.shared.call(.grantDetachedFallback(grant))
-        }
-        HarborProxyAgentClient.shared.disconnect()
-    }
-
-    private func detachedFallbackGrant() -> HarborDetachedFallbackGrant? {
-        guard fallbackPolicy.enabled, configurationLoaded, networkOnline,
-              migrationGateway == nil, let original = activeNode,
-              let backend = gatewayBackend, original.id == backend.nodeID,
-              original.endpointSignature == backend.endpointSignature,
-              let ip = backend.observedExitIP,
-              let evidence = nodeExitNetworkEvidence[original.id],
-              evidence.networkEpoch == connectionCoordinator.networkEpoch,
-              HarborProxyFallbackPolicy.ExitConstraint(evidence: evidence, observedIP: ip) != nil
-        else { return nil }
-        let remaining = max(0, 3 - attemptedFallbackIDs.subtracting([original.id]).count)
-        let candidates = Array(nodes.filter {
-            $0.id != original.id && !attemptedFallbackIDs.contains($0.id)
-                && fallbackPolicy.permits(nodeID: $0.id, signature: $0.endpointSignature)
-                && $0.protocolName == original.protocolName && supportsCore(for: $0)
-        }.sorted { $0.id < $1.id }.prefix(remaining))
-        guard !candidates.isEmpty else { return nil }
-        // Do not delegate an unverified or altered subscription underlay.
-        var underlayNode: HarborProxyNode?
-        if let id = backend.underlayID {
-            guard let base = nodes.first(where: { $0.id == id }), let engine = backend.underlay,
-                  engine.configurationUnchanged,
-                  let bytes = try? Data(contentsOf: engine.configuration),
-                  let expected = try? HarborXrayConfig.make(node: base, httpPort: engine.port,
-                      ruleMode: false, routeAllViaProxy: true),
-                  let actual = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
-                  let originalConfig = try? JSONSerialization.jsonObject(with: expected) as? [String: Any],
-                  let actualOutbounds = actual["outbounds"] as? [[String: Any]],
-                  let expectedOutbounds = originalConfig["outbounds"] as? [[String: Any]],
-                  let a = actualOutbounds.first(where: { $0["tag"] as? String == "proxy" }),
-                  let b = expectedOutbounds.first(where: { $0["tag"] as? String == "proxy" }),
-                  NSDictionary(dictionary: a).isEqual(to: b)
-            else { return nil }
-            underlayNode = base
-        }
-        return HarborDetachedFallbackGrant(primaryID: backend.primary.id, sourceNode: original,
-            sourceEvidence: evidence, candidates: candidates, underlayNode: underlayNode,
-            warpAccount: backend.warp?.account)
+        return released
     }
 
     @discardableResult
     func stop(interactive: Bool = false) async -> Bool {
         guard !shuttingDownConnection else { return false }
+        if !quittingApplication, store.lastNativeSelection != nil {
+            store.lastNativeSelection = nil
+            persist()
+        }
+        bootstrapRetryTask?.cancel()
+        bootstrapRetryTask = nil
         shuttingDownConnection = true
         connectionPhase = .stopping
         cancelGatewayRecovery(reset: true)
         defer {
             shuttingDownConnection = false
             connectionCoordinator.endStop()
+            scheduleAutomaticLatency(backoff: 60)
             if connectionPhase == .stopping { connectionPhase = running ? (healthy ? .connected : .degraded) : .stopped }
         }
         connectionCoordinator.beginStop()
@@ -4108,13 +4774,11 @@ final class HarborProxyManager: ObservableObject {
         activationPreflightCancellation?.cancel()
         vpnGateDownloadCancellation?.cancel()
         warpRegistrationTask?.cancel()
-        warpDiscoveryPool.invalidate()
         cancelActiveExitClassification()
         cancelLatencyTests()
         cancelAllExitGeoWork()
-        websiteCancellation?.cancel()
         let shutdownDeadline = ContinuousClock.now + .seconds(35)
-        while activationInProgress || connectionTransition || latencyTesting || exitGeoCleaningUp || websiteChecking {
+        while bootstrapping || activationInProgress || connectionTransition || latencyTesting || exitGeoCleaningUp || vpnGateDownloadCancellation != nil {
             guard ContinuousClock.now < shutdownDeadline else {
                 detail = "后台操作尚未结束，当前代理已保留，请稍后重试"
                 return false
@@ -4125,61 +4789,57 @@ final class HarborProxyManager: ObservableObject {
                 }
             }
         }
-        await warpDiscoveryPool.shutdown()
+        return await releaseOwnedProxy()
+    }
+
+    private func releaseOwnedProxy(recovered: HarborProxyAgentSnapshot? = nil) async -> Bool {
         if HarborProxyRecoveryPolicy.mustRestoreBeforeStop(hasBackup: HarborSystemProxy.hasBackup) {
             do { try await HarborSystemProxy.restore() }
             catch {
-                detail = "系统代理未恢复，已保留代理内核运行：" + error.localizedDescription
-                refreshSystemProxyState()
+                detail = "无法恢复系统代理，退出暂缓：" + error.localizedDescription
+                refreshSystemProxyState(synchronizeOwnership: true)
                 return false
             }
         }
+        defer { refreshSystemProxyState(synchronizeOwnership: true) }
         systemManaged = false
-        // Before stopping the legacy process, recover any unadopted staging
-        // handles left by a lost IPC reply. All system references were restored above.
-        if FileManager.default.fileExists(atPath: legacyMigrationURL.path),
-           FileManager.default.fileExists(atPath: HarborProxyAgentConstants.journalURL.path) {
-            guard let snapshot = try? await HarborProxyAgentClient.shared.inspect(),
-                  snapshot.operationInProgress != true else {
-                detail = "迁移服务状态未确认，保留恢复记录"; return false
+        do {
+            if priorMihomoStage.exists { try await priorMihomoStage.retire() }
+            var snapshot = recovered
+            if snapshot == nil, !hasMihomoRuntime,
+               FileManager.default.fileExists(atPath: HarborProxyAgentConstants.journalURL.path),
+               !HarborProxyLoginPolicy.isQuiescent(root: root) {
+                snapshot = try await HarborProxyAgentClient.shared.inspect()
             }
-            runtimeSupervisor.adoptSnapshot(snapshot)
-            for entry in snapshot.gateways {
-                guard let handle = try? HarborAgentGateway(httpPort: entry.port),
-                      await handle.stop() else {
-                    detail = "迁移入口仍被使用或尚未回收"; return false
-                }
-            }
-        }
-        let stopped = await stopCore()
-        if stopped, FileManager.default.fileExists(atPath: legacyMigrationURL.path) {
-            // Explicit disconnect also retires an unadopted staging gateway.
-            // The agent refuses any listener that remains referenced by macOS.
-            if FileManager.default.fileExists(atPath: HarborProxyAgentConstants.journalURL.path) {
-                guard let snapshot = try? await HarborProxyAgentClient.shared.inspect() else {
-                    detail = "迁移服务状态未确认，保留恢复记录"; return false
-                }
+            if let snapshot, snapshot.mihomoResident == nil {
                 runtimeSupervisor.adoptSnapshot(snapshot)
                 for entry in snapshot.gateways {
-                    guard let gateway = try? HarborAgentGateway(httpPort: entry.port),
-                          await gateway.stop() else {
-                        detail = "迁移入口尚未回收，保留恢复记录"; return false
-                    }
+                    let gateway = try HarborAgentGateway(httpPort: entry.port)
+                    guard await gateway.stop() else { throw HarborProxyError.invalid("原代理入口尚未释放") }
                 }
                 guard await runtimeSupervisor.reap(excluding: []) else {
-                    detail = "迁移内核尚未回收"; return false
+                    throw HarborProxyError.invalid("原代理进程尚未退出")
                 }
-                HarborProxyAgentClient.shared.disconnect()
+                localGateway = nil
+                migrationGateway = nil
             }
-            try? FileManager.default.removeItem(at: legacyMigrationURL)
+            guard await stopCore() else { return false }
+            if FileManager.default.fileExists(atPath: legacyMigrationURL.path) {
+                try FileManager.default.removeItem(at: legacyMigrationURL)
+            }
+            return true
+        } catch {
+            detail = "代理尚未断开：" + error.localizedDescription
+            return false
         }
-        refreshSystemProxyState()
-        return stopped
     }
 
-    /// Stop only our Xray child. Node switching keeps the fixed macOS proxy
-    /// address and the ownership/recovery snapshot intact; no authorization.
     private var coreProcessAlive: Bool {
+        if let state = mihomoState {
+            return state.ready && state.pid != nil && state.httpPort.map {
+                portListening($0) && portListening($0 + 1)
+            } == true
+        }
         if let gatewayBackend {
             return gatewayBackend.alive && localGateway?.isReady == true
                 && localGateway?.routingBackendID == gatewayBackend.primary.id
@@ -4200,10 +4860,10 @@ final class HarborProxyManager: ObservableObject {
                 catch { return }
                 guard let self, !Task.isCancelled else { return }
                 if !self.connectionTransition && !self.shuttingDownConnection {
-                    await self.reapDrainedGatewayBackend()
+                    await self.reapDrainedGatewayBackends()
                 }
-                await self.reconcileXrayLiveness()
-                if self.running, self.networkOnline, self.gatewayRecoveryTask == nil,
+                await self.reconcileCoreLiveness()
+                if self.running, !self.mihomoWaitingForNode, self.networkOnline, self.gatewayRecoveryTask == nil,
                    !self.connectionTransition, !self.shuttingDownConnection,
                    !self.checkingConnectivity, let port = self.localPort,
                    Date().timeIntervalSince(self.lastActiveHealthCheckAt ?? .distantPast)
@@ -4247,16 +4907,28 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
-    private func reconcileXrayLiveness() async {
+    private func reconcileCoreLiveness() async {
         guard running, !connectionTransition, !shuttingDownConnection, !activationInProgress else { return }
+        if hasMihomoRuntime {
+            await reconcileMihomoLiveness()
+            return
+        }
         if let localGateway {
+            let generation = connectionGeneration
             guard let snapshot = try? await HarborProxyAgentClient.shared.inspect() else {
+                guard generation == connectionGeneration, !connectionTransition,
+                      !shuttingDownConnection, !activationInProgress else { return }
                 healthy = false
+                checkingConnectivity = false
                 connectionPhase = networkOnline ? .degraded : .offline
                 status = "独立代理服务暂不可达"
+                if !portListening(localGateway.port) || !portListening(localGateway.port + 1) {
+                    await restoreFailedSystemProxy(port: localGateway.port)
+                }
                 return
             }
-            guard !connectionTransition, !shuttingDownConnection, !activationInProgress else { return }
+            guard generation == connectionGeneration, !connectionTransition,
+                  !shuttingDownConnection, !activationInProgress else { return }
             runtimeSupervisor.adoptSnapshot(snapshot)
             localGateway.refresh(snapshot)
             migrationGateway?.refresh(snapshot)
@@ -4288,23 +4960,26 @@ final class HarborProxyManager: ObservableObject {
             }
             return
         }
-        await handleUnexpectedXrayExit(pid: child?.processIdentifier ?? adoptedPID)
+        await handleUnexpectedLegacyExit(pid: child?.processIdentifier ?? adoptedPID)
     }
 
-    private func handleUnexpectedXrayExit(pid: Int32?) async {
+    private func handleUnexpectedLegacyExit(pid: Int32?) async {
         guard !connectionTransition, !shuttingDownConnection, !intentionallyStoppingCore, running else { return }
         if let localGateway {
             guard !coreProcessAlive else { return }
-            // The stable entry survives backend failure. Fail closed and
-            // retain system ownership; an explicit reconnect can rebuild it.
-            await localGateway.suspendRouting(closeExisting: true)
-            await migrationGateway?.suspendRouting(closeExisting: true)
             healthy = false
             checkingConnectivity = false
+            // Release the original system settings if this dead route still
+            // owns macOS's proxy. The loopback gateway never forwards direct.
+            await restoreFailedSystemProxy(port: localGateway.port)
+            await localGateway.suspendRouting(closeExisting: true)
+            await migrationGateway?.suspendRouting(closeExisting: true)
             if gatewayRecoveryTask == nil || !networkOnline {
                 connectionPhase = networkOnline ? .degraded : .offline
                 status = networkOnline ? "代理后端异常 · 等待恢复" : "网络离线"
-                detail = "固定入口已保留，未绕过代理"
+                if !detail.contains("macOS 网络设置") && !detail.contains("系统代理恢复失败") {
+                    detail = "固定入口暂未验证，等待后台恢复"
+                }
             }
             if networkOnline, gatewayRecoveryTask == nil, !activationInProgress {
                 proxyAudit("gateway_backend_unavailable", nodeID: activeNodeID)
@@ -4338,6 +5013,7 @@ final class HarborProxyManager: ObservableObject {
     }
 
     private func stopCore() async -> Bool {
+        if hasMihomoRuntime { return await stopMihomoCore() }
         if localGateway != nil || (runtimeSupervisor.hasEngines && child == nil && adoptedPID == nil) {
             return await stopGatewayCore()
         }
@@ -4404,8 +5080,9 @@ final class HarborProxyManager: ObservableObject {
     }
 
     private func stopGatewayCore() async -> Bool {
-        guard !HarborSystemProxy.currentUsesManagedListener else {
-            detail = "系统代理仍使用固定入口，已保留监听服务"
+        let legacyPorts = [localGateway?.port, migrationGateway?.port].compactMap { $0 }
+        guard !legacyPorts.contains(where: HarborSystemProxy.referencesListener) else {
+            detail = "系统代理仍使用原入口，已保留监听服务"
             return false
         }
         connectionGeneration &+= 1
@@ -4444,7 +5121,7 @@ final class HarborProxyManager: ObservableObject {
         }
         localGateway = nil
         gatewayBackend = nil
-        drainingBackend = nil
+        drainingBackends.removeAll()
         child = nil
         configPath = nil
         underlayChild = nil
@@ -4463,91 +5140,9 @@ final class HarborProxyManager: ObservableObject {
         return true
     }
 
-    /// A previous app instance can exit without stopping Xray if macOS
-    /// declined restoring the system proxy. Reuse its already-working listener
-    /// instead of waiting for it to quit and racing for fixed ports.
-    private func adoptExistingXray() async -> Bool {
-        guard HarborSystemProxy.isOwned(),
-              let data = try? Data(contentsOf: runtimeRecordURL),
-              let record = try? JSONDecoder().decode(HarborProxyProcessRecord.self, from: data),
-              selectedNode != nil,
-              await recordedXrayIsOrphan(record),
-              portListening(configuredHTTPPort),
-              portListening(configuredHTTPPort + 1) else { return false }
-        if let underlay = record.underlay, !(await validAdoptedUnderlay(underlay)) { return false }
-        if let endpoint = record.warpEndpoint {
-            guard let account = store.warpAccount else { return false }
-            activeWARPProfile = HarborWARPProfile(account: account, endpoint: endpoint)
-        }
-        adoptedPID = record.pid
-        adoptedUnderlayPID = record.underlay?.pid
-        underlayPort = record.underlay?.httpPort
-        underlayConfigPath = record.underlay.map { URL(fileURLWithPath: $0.configPath) }
-        if let id = record.underlay?.nodeID { vpnGateUnderlayNodeID = id }
-        configPath = URL(fileURLWithPath: record.configPath)
-        localPort = configuredHTTPPort
-        running = true
-        startLivenessMonitoring()
-        systemManaged = true
-        // Adopt the actual outbound, never just the saved selectedID. If an
-        // older connection differs, keep its listeners alive but clearly show
-        // identity as unknown instead of reporting a false successful switch.
-        let configData = configPath.flatMap { try? Data(contentsOf: $0) }
-        let matched = configData.flatMap { data in
-            nodes.first { node in
-                HarborIndependentWARP.isBuiltIn(node)
-                    ? activeWARPProfile.map {
-                        HarborWARPConfig.matches(configuration: data, profile: $0,
-                                                httpPort: configuredHTTPPort)
-                      } ?? false
-                    : node.protocolName == "openvpn"
-                    ? HarborMihomoConfig.matches(
-                        configuration: data, node: node,
-                        underlaySocksPort: record.underlay.map { $0.httpPort + 1 },
-                        warpProfile: activeWARPProfile)
-                    : HarborProxyRuntimeIdentity.matches(configuration: data, node: node)
-            }
-        }
-        activeNodeID = matched?.id
-        warpExitIP = nil
-        healthy = false
-        checkingConnectivity = matched != nil
-        status = matched == nil ? "运行节点未能匹配保存的配置" : "已启动 · 正在检测网络"
-        detail = matched == nil ? "已有代理仍在运行，但其实际节点不在当前列表；重新选择节点以恢复一致" : "已核验并接管上次运行的节点"
-        proxyAudit(matched == nil ? "adopt_identity_unknown" : "adopt_matched", nodeID: matched?.id)
-        if let matched, selectedID != matched.id {
-            selectedID = matched.id
-            persist()
-        }
-        guard matched != nil else { return true }
-        connectionGeneration &+= 1
-        let generation = connectionGeneration
-        let port = configuredHTTPPort
-        healthTask?.cancel()
-        healthTask = Task { [weak self] in
-            guard let self else { return }
-            await self.finishHealthCheck(
-                port: port,
-                generation: generation,
-                systemProxyInteractive: false
-            )
-        }
-        return true
-    }
-
-    private func validAdoptedUnderlay(_ record: HarborProxyUnderlayRecord) async -> Bool {
-        guard await recordedUnderlayIsOrphan(record),
-              portListening(record.httpPort), portListening(record.httpPort + 1),
-              let node = nodes.first(where: { $0.id == record.nodeID }),
-              let config = try? Data(contentsOf: URL(fileURLWithPath: record.configPath)) else {
-            return false
-        }
-        return HarborProxyRuntimeIdentity.matches(configuration: config, node: node)
-    }
-
     /// Only remove an orphan that matches Harbor's unique config path and executable.
     /// Never kill a PID solely because a prior runtime record contains that number.
-    private func recordedXrayIsOrphan(_ record: HarborProxyProcessRecord) async -> Bool {
+    private func recordedLegacyXrayIsOrphan(_ record: HarborProxyProcessRecord) async -> Bool {
         await recordedProcessIsOrphan(pid: record.pid, configPath: record.configPath,
                                 executablePath: record.executablePath, prefix: "runtime-")
     }
@@ -4598,7 +5193,7 @@ final class HarborProxyManager: ObservableObject {
         if isAlive {
             guard let identity = HarborProcessIdentity.capture(pid: record.pid),
                   identity.executablePath == URL(fileURLWithPath: record.executablePath).resolvingSymlinksInPath().path,
-                  await recordedXrayIsOrphan(record), identity.isCurrent else {
+                  await recordedLegacyXrayIsOrphan(record), identity.isCurrent else {
                 detail = "旧 Xray 仍由其他进程管理或运行身份已变更，已停止自动清理"
                 return
             }
@@ -4609,7 +5204,7 @@ final class HarborProxyManager: ObservableObject {
             if Darwin.kill(record.pid, 0) == 0 {
                 // Revalidate immediately before escalating, protecting against
                 // PID reuse and accidental termination of unrelated processes.
-                guard identity.isCurrent, await recordedXrayIsOrphan(record), identity.isCurrent else {
+                guard identity.isCurrent, await recordedLegacyXrayIsOrphan(record), identity.isCurrent else {
                     detail = "旧 Xray 身份发生变化，已停止自动清理"
                     return
                 }

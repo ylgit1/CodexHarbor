@@ -65,21 +65,21 @@ struct HarborSettingsView: View {
                 environmentRow("Cloudflared", available: environment.cloudflared,
                                detail: "公网 HTTPS 启用时下载")
                 Divider().opacity(0.4).padding(.horizontal, 16)
-                environmentRow("Xray 与路由数据", available: proxy.coreInstalled,
+                environmentRow("Mihomo 与路由数据", available: proxy.mihomoInstalled,
                                detail: "网络代理使用")
                 Divider().opacity(0.4).padding(.horizontal, 16)
                 environmentRow("Git", available: environment.git,
                                detail: "本地项目 Git 工具")
-                if !proxy.coreInstalled {
+                if !proxy.mihomoInstalled {
                     Divider().opacity(0.4).padding(.horizontal, 16)
                     HStack {
-                        Text(proxy.installingCore ? "正在从应用安装包恢复 Xray" : "Xray 内置资源未就绪，可离线恢复")
+                        Text(proxy.installingCore ? "正在从应用安装包恢复 Mihomo" : "Mihomo 内置资源未就绪，可离线恢复")
                             .font(.system(size: 10.5))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button(proxy.installingCore ? "恢复中…" : "恢复内置 Xray") {
+                        Button(proxy.installingCore ? "恢复中…" : "恢复内置 Mihomo") {
                             Task {
-                                await proxy.installBundledXray()
+                                await proxy.repairBundledMihomo()
                                 environment.refresh()
                             }
                         }

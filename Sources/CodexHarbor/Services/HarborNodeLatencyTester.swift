@@ -1,6 +1,7 @@
 import CodexHarborCore
 import Darwin
 import Foundation
+import Network
 
 /// Shared cancellation for a bounded batch of end-to-end proxy probes.
 final class HarborLatencyCancellation: @unchecked Sendable {
@@ -47,12 +48,19 @@ final class HarborLatencyCancellation: @unchecked Sendable {
     }
 }
 
-/// Safe summaries of probe failures, not raw Xray stderr or credentials.
+/// Bounded, user-safe evidence from a probe.
 struct HarborNodeDelayReport: Sendable {
     let milliseconds: Int?
     let failure: String?
+    var performed = true
+    var coldStartMilliseconds: Int? = nil
+    var vpnGateMeasurement: HarborVPNGateMeasurement? = nil
+    var issue: HarborProxyProbeIssue? = nil
     static func failed(_ description: String) -> Self {
         Self(milliseconds: nil, failure: description)
+    }
+    static func skipped(_ description: String) -> Self {
+        Self(milliseconds: nil, failure: description, performed: false)
     }
     static func succeeded(_ value: Int) -> Self {
         Self(milliseconds: value, failure: nil)
@@ -89,60 +97,42 @@ enum HarborProbeProcessReaper {
     }
 }
 
-final class HarborRealDelayBatch: @unchecked Sendable {
-    private let engine: Process
-    private let configPath: URL
-    private let basePort: Int
-    private let portsByNodeID: [String: Int]
-    private let cancellation: HarborLatencyCancellation
-    private let lease: UUID
-    private let closeLock = NSLock()
-    private var closed = false
-    var hasRunningEngine: Bool { closeLock.withLock { !closed && engine.isRunning } }
-
-    init(engine: Process, config: URL, basePort: Int, nodes: [HarborProxyNode],
-         cancellation: HarborLatencyCancellation, lease: UUID) {
-        self.engine = engine
-        configPath = config
-        self.basePort = basePort
-        portsByNodeID = Dictionary(uniqueKeysWithValues: nodes.enumerated().map {
-            ($0.element.id, basePort + $0.offset)
-        })
-        self.cancellation = cancellation
-        self.lease = lease
-    }
-
-    func close() async {
-        guard closeLock.withLock({
-            if closed { return false }
-            closed = true
-            return true
-        }) else { return }
-        await HarborProbeRetirementQueue.shared.retire(.init(
-            process: engine, config: configPath, port: basePort,
-            portCount: portsByNodeID.count, lease: lease))
-    }
-
-    func measure(node: HarborProxyNode) async -> HarborNodeDelayReport {
-        guard let port = portsByNodeID[node.id], engine.isRunning else {
-            return .failed("测速内核未启动或已退出")
-        }
-        return await HarborNodeLatencyTester.measureHTTP(httpPort: port, cancellation: cancellation)
-    }
-
-    func exitLocationReport(node: HarborProxyNode) async -> HarborNodeExitGeoReport {
-        guard let port = portsByNodeID[node.id], !cancellation.isCancelled,
-              !Task.isCancelled, engine.isRunning else {
-            return .notStarted("地区检测内核未启动或已退出")
-        }
-        return .probed(await HarborNodeGeoIPResolver.exitLocation(socksPort: port, cancellation: cancellation))
-    }
-}
-
 enum HarborNodeLatencyTester {
     private static let portLock = NSLock()
     private nonisolated(unsafe) static var reservedPorts: Set<Int> = []
     static let openVPNVerificationURL = URL(string: "https://www.gstatic.com/generate_204")!
+
+    static func measureTCP(_ node: HarborProxyNode, cancellation: HarborLatencyCancellation) async -> Int? {
+        guard !cancellation.isCancelled, !Task.isCancelled, (1...65535).contains(node.port),
+              let port = NWEndpoint.Port(rawValue: UInt16(node.port)) else { return nil }
+        let connection = NWConnection(host: NWEndpoint.Host(node.host), port: port, using: .tcp)
+        let (states, result) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready: result.yield(true); result.finish()
+            case .failed, .cancelled: result.yield(false); result.finish()
+            default: break
+            }
+        }
+        let observer = cancellation.observe { connection.cancel(); result.finish() }
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            connection.cancel()
+            result.finish()
+        }
+        defer {
+            deadline.cancel()
+            connection.cancel()
+            if let observer { cancellation.removeObserver(observer) }
+        }
+        let started = ContinuousClock.now
+        connection.start(queue: .global(qos: .utility))
+        for await ready in states where ready && !cancellation.isCancelled && !Task.isCancelled {
+            let elapsed = started.duration(to: .now).components
+            return max(1, Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
+        }
+        return nil
+    }
 
     static let realPingURL: URL = {
         let path = FileManager.default.homeDirectoryForCurrentUser
@@ -162,126 +152,98 @@ enum HarborNodeLatencyTester {
         await measureHTTP(httpPort: port, cancellation: cancellation ?? HarborLatencyCancellation()).milliseconds != nil
     }
 
-    static func measureHTTP(httpPort: Int, cancellation: HarborLatencyCancellation) async -> HarborNodeDelayReport {
+    static func measureHTTP(httpPort: Int, cancellation: HarborLatencyCancellation,
+                            target: URL = realPingURL) async -> HarborNodeDelayReport {
         guard (1...65_535).contains(httpPort), !cancellation.isCancelled, !Task.isCancelled,
               let lease = await HarborProbeBudget.requests.acquire(cancellation) else {
             return .failed("测试已取消")
         }
-        let report = await performHTTPMeasurement(port: httpPort, cancellation: cancellation)
+        let report = await performHTTPMeasurement(port: httpPort, cancellation: cancellation, target: target)
         await HarborProbeBudget.requests.release(lease)
         return report
     }
 
-    private static func performHTTPMeasurement(port: Int, cancellation: HarborLatencyCancellation) async -> HarborNodeDelayReport {
-        let target = realPingURL
-        let deadline = ContinuousClock.now + .seconds(HarborProxyLatencyPolicy.requestTimeoutSeconds)
-        var timings: [Int] = []
+    private final class MeasurementDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            let usesHTTPS = task.originalRequest?.url?.scheme?.lowercased() == "https"
+            completionHandler(!usesHTTPS || request.url?.scheme?.lowercased() == "https" ? request : nil)
+        }
+    }
+
+    private static func performHTTPMeasurement(port: Int, cancellation: HarborLatencyCancellation,
+                                               target: URL) async -> HarborNodeDelayReport {
+        let seconds = HarborProxyLatencyPolicy.requestTimeoutSeconds
+        let deadline = ContinuousClock.now + .seconds(seconds)
+        let configuration = HarborProxyHTTP.configuration(httpPort: port)
+        configuration.timeoutIntervalForResource = TimeInterval(seconds)
+        configuration.waitsForConnectivity = false
+        let session = URLSession(configuration: configuration, delegate: MeasurementDelegate(), delegateQueue: nil)
+        let observer = cancellation.observe { session.invalidateAndCancel() }
+        let timer = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            session.invalidateAndCancel()
+        }
+        defer {
+            timer.cancel()
+            if let observer { cancellation.removeObserver(observer) }
+            session.invalidateAndCancel()
+        }
+
+        var fastest: Int?
+        var failure = "真实测速超时"
         for index in 0..<HarborProxyLatencyPolicy.realPingRequestCount {
             guard !cancellation.isCancelled, !Task.isCancelled else { return .failed("测试已取消") }
             let remaining = ContinuousClock.now.duration(to: deadline)
-            guard remaining > .zero else { return .failed("真实测速超时") }
+            guard remaining > .zero else { break }
             let parts = remaining.components
             let timeout = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
             var request = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData)
             request.timeoutInterval = timeout
             let started = ContinuousClock.now
-            let load = Task {
-                try await HarborProxyHTTPBody.data(for: request,
-                    configuration: HarborProxyHTTP.configuration(httpPort: port),
-                    limit: 16_384, timeout: timeout)
-            }
-            let observer = cancellation.observe { load.cancel() }
-            defer { if let observer { cancellation.removeObserver(observer) } }
             do {
-                let (_, response) = try await withTaskCancellationHandler {
-                    try await load.value
-                } onCancel: {
-                    load.cancel()
+                let (bytes, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                      target.path != "/generate_204" || http.statusCode == 204 else {
+                    throw HarborProxyError.invalid("测速站点响应无效")
                 }
-                if target.path == "/generate_204" && response.statusCode != 204 {
-                    return .failed("测速站点未返回预期的 HTTP 204")
+                let limit = 16_384
+                guard response.expectedContentLength <= Int64(limit) else {
+                    throw HarborProxyError.invalid("测速响应超过大小限制")
                 }
+                var received = 0
+                for try await _ in bytes {
+                    received += 1
+                    guard received <= limit else { throw HarborProxyError.invalid("测速响应超过大小限制") }
+                }
+                let elapsed = started.duration(to: .now).components
+                let measured = max(1, Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000))
+                fastest = min(fastest ?? measured, measured)
             } catch {
                 if cancellation.isCancelled || Task.isCancelled { return .failed("测试已取消") }
                 if (error as? URLError)?.code == .timedOut || ContinuousClock.now >= deadline {
-                    return .failed("真实测速超时")
+                    failure = "真实测速超时"
+                } else if error is HarborProxyError {
+                    failure = error.localizedDescription
+                } else {
+                    failure = "测速地址连接、TLS 或 HTTP 请求失败"
                 }
-                if error is HarborProxyError { return .failed(error.localizedDescription) }
-                return .failed("测速地址连接、TLS 或 HTTP 请求失败")
+                // An exhausted socket or invalid response does not erase a
+                // previously successful sample from the same bounded test.
+                break
             }
-            let elapsed = started.duration(to: .now).components
-            timings.append(max(1, Int(elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000)))
             if index + 1 < HarborProxyLatencyPolicy.realPingRequestCount {
                 do { try await Task.sleep(for: .milliseconds(HarborProxyLatencyPolicy.realPingPauseMilliseconds)) }
                 catch { return .failed("测试已取消") }
             }
         }
-        guard !cancellation.isCancelled, let fastest = timings.min() else { return .failed("测试已取消") }
-        return .succeeded(fastest)
+        guard !cancellation.isCancelled, !Task.isCancelled else { return .failed("测试已取消") }
+        return fastest.map(HarborNodeDelayReport.succeeded) ?? .failed(failure)
     }
 
-    static func startRealBatch(nodes: [HarborProxyNode], root: URL,
-                               cancellation: HarborLatencyCancellation) async -> HarborRealDelayBatch? {
-        guard !nodes.isEmpty, Set(nodes.map(\.id)).count == nodes.count,
-              let lease = await HarborProbeBudget.engines.acquire(cancellation) else { return nil }
-        guard !cancellation.isCancelled, let basePort = reservePortRange(nodes.count) else {
-            await HarborProbeBudget.engines.release(lease)
-            return nil
-        }
-        let config = root.appendingPathComponent("probe-batch-\(UUID().uuidString).json")
-        let engine = Process()
-        do {
-            let data = try HarborXrayConfig.makeRealPingBatch(nodes: nodes, basePort: basePort)
-            try HarborProbeFiles.write(data, to: config)
-            engine.executableURL = root.appendingPathComponent("xray")
-            engine.currentDirectoryURL = root
-            engine.arguments = ["run", "-config", config.path]
-            engine.standardInput = FileHandle.nullDevice
-            engine.standardOutput = FileHandle.nullDevice
-            engine.standardError = FileHandle.nullDevice
-            guard !cancellation.isCancelled else { throw CancellationError() }
-            try engine.run()
-            HarborProbeFiles.record(engine, config: config)
-            guard await awaitListening(port: basePort, process: engine, cancellation: cancellation),
-                  await awaitListening(port: basePort + nodes.count - 1, process: engine, cancellation: cancellation) else {
-                throw HarborProxyError.invalid("测速端口未就绪")
-            }
-            return HarborRealDelayBatch(engine: engine, config: config, basePort: basePort,
-                                        nodes: nodes, cancellation: cancellation, lease: lease)
-        } catch {
-            await HarborProbeRetirementQueue.shared.retire(.init(
-                process: engine, config: config, port: basePort, portCount: nodes.count, lease: lease))
-            return nil
-        }
-    }
-
-    static func probeExitLocation(
-        node: HarborProxyNode, root: URL, cancellation: HarborLatencyCancellation,
-        batch: HarborRealDelayBatch? = nil
-    ) async -> HarborNodeExitGeoReport {
-        if let batch {
-            let report = await batch.exitLocationReport(node: node)
-            if report.started { return report }
-        }
-        guard let isolated = await startRealBatch(nodes: [node], root: root, cancellation: cancellation) else {
-            return .notStarted("节点检测内核未启动，请检查配置或端口")
-        }
-        let report = await isolated.exitLocationReport(node: node)
-        await isolated.close()
-        return report
-    }
-
-    static func measure(node: HarborProxyNode, root: URL,
-                        cancellation: HarborLatencyCancellation) async -> HarborNodeDelayReport {
-        guard let batch = await startRealBatch(nodes: [node], root: root, cancellation: cancellation) else {
-            return .failed("节点配置无效或测速内核未启动")
-        }
-        let report = await batch.measure(node: node)
-        await batch.close()
-        return report
-    }
-
-    private static func reservePortRange(_ count: Int) -> Int? {
+    static func reservePortRange(_ count: Int) -> Int? {
         guard (1...HarborProxyLatencyPolicy.realPingBatchSize).contains(count) else { return nil }
         portLock.lock()
         defer { portLock.unlock() }
@@ -393,28 +355,14 @@ enum HarborMihomoLatencyTester {
         } ?? .failed(cancellation.isCancelled ? "测试已取消" : "Mihomo/OpenVPN 未能启动")
     }
 
-    static func websiteReport(socksPort: Int, cancellation: HarborLatencyCancellation) async -> String {
-        async let youtube = curlRequest(url: "https://www.youtube.com/", socksPort: socksPort,
-                                        timeout: 8, cancellation: cancellation, follow: true)
-        async let chatgpt = curlRequest(url: "https://chatgpt.com/", socksPort: socksPort,
-                                        timeout: 8, cancellation: cancellation, follow: true)
-        let (video, chat) = await (youtube, chatgpt)
-        func label(_ name: String, _ result: CurlResult?) -> String {
-            guard let result else { return "\(name) 请求未完成" }
-            if result.succeeded { return "\(name) 首页响应 (HTTP \(result.status))" }
-            if result.exitCode == 28 { return "\(name) 请求超时" }
-            if result.status != 0 { return "\(name) HTTP \(result.status)" }
-            return "\(name) HTTPS 连接失败"
-        }
-        return label("YouTube", video) + "；" + label("ChatGPT", chat) + "。仅检查首页响应。"
-    }
-
     static func exitLocationReport(
         node: HarborProxyNode, root: URL, cancellation: HarborLatencyCancellation,
-        underlaySocksPort: Int? = nil, warpProfile: HarborWARPProfile? = nil
+        underlaySocksPort: Int? = nil, warpProfile: HarborWARPProfile? = nil,
+        nativeUnderlay: HarborProxyNode? = nil
     ) async -> HarborNodeExitGeoReport {
         let report = await withProxy(node: node, root: root, cancellation: cancellation,
-                                     underlaySocksPort: underlaySocksPort, warpProfile: warpProfile) { port, _ in
+                                     underlaySocksPort: underlaySocksPort, warpProfile: warpProfile,
+                                     nativeUnderlay: nativeUnderlay) { port, _ in
             HarborNodeExitGeoReport.probed(await HarborNodeGeoIPResolver.exitLocation(
                 socksPort: port, cancellation: cancellation))
         }
@@ -423,7 +371,7 @@ enum HarborMihomoLatencyTester {
 
     private static func withProxy<T: Sendable>(
         node: HarborProxyNode, root: URL, cancellation: HarborLatencyCancellation,
-        underlaySocksPort: Int?, warpProfile: HarborWARPProfile?,
+        underlaySocksPort: Int?, warpProfile: HarborWARPProfile?, nativeUnderlay: HarborProxyNode? = nil,
         action: @escaping @Sendable (Int, HarborProbeDiagnostics?) async -> T
     ) async -> T? {
         guard let lease = await HarborProbeBudget.engines.acquire(cancellation) else { return nil }
@@ -437,7 +385,8 @@ enum HarborMihomoLatencyTester {
         var result: T?
         do {
             try HarborProbeFiles.write(HarborMihomoConfig.make(
-                node: node, httpPort: port, underlaySocksPort: underlaySocksPort, warpProfile: warpProfile
+                node: node, httpPort: port, underlaySocksPort: underlaySocksPort,
+                warpProfile: warpProfile, nativeUnderlay: nativeUnderlay
             ), to: config)
             engine.executableURL = root.appendingPathComponent("mihomo")
             engine.currentDirectoryURL = root
@@ -488,7 +437,7 @@ enum HarborMihomoLatencyTester {
     }
 
     private static func curlRequest(url: String, socksPort: Int, timeout: Int,
-                                    cancellation: HarborLatencyCancellation, follow: Bool = false) async -> CurlResult? {
+                                    cancellation: HarborLatencyCancellation) async -> CurlResult? {
         guard !cancellation.isCancelled, !Task.isCancelled,
               let lease = await HarborProbeBudget.requests.acquire(cancellation) else { return nil }
         var arguments = [
@@ -496,7 +445,6 @@ enum HarborMihomoLatencyTester {
             "--proxy", "socks5h://127.0.0.1:\(socksPort)", "--noproxy", "",
             "--output", "/dev/null", "--write-out", "%{http_code} %{time_total}"
         ]
-        if follow { arguments += ["--location", "--max-redirs", "3", "--proto-redir", "=https"] }
         arguments += ["--url", url]
         let output = try? await HarborProxyCommand.run(
             URL(fileURLWithPath: "/usr/bin/curl"), arguments: arguments,

@@ -20,11 +20,9 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 ARCH = "arm64" if platform.machine() == "arm64" else "x86_64"
-XRAY = ROOT / "Resources" / "Xray" / ARCH / "xray"
 MIHOMO = ROOT / "Resources" / "Mihomo" / ARCH / "mihomo"
 MARKER = b"harbor-offline-engine-fixture"
 ENV = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
-ENV["XRAY_LOCATION_ASSET"] = str(XRAY.parent)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -88,6 +86,25 @@ def start(stack, args, log, ports):
     raise RuntimeError("Engine listener timeout: " + log.name)
 
 
+def start_vless_fixture(stack, root, port, credential, *, socks_port=None, hosts=None, access_log=None):
+    """A bundled Mihomo VLESS inbound, optionally with a second local SOCKS port."""
+    listener = {"name": "fixture-vless-in", "type": "vless", "listen": "127.0.0.1",
+                "port": port, "users": [{"username": "fixture", "uuid": credential}],
+                "allow-insecure": True}  # Plain VLESS only inside the loopback fixture.
+    listeners = [listener]
+    if socks_port is not None:
+        listeners.append({"name": "fixture-socks-in", "type": "socks",
+                          "listen": "127.0.0.1", "port": socks_port, "udp": True})
+    directory = root / f"upstream-{port}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    settings = config(directory / "config.json", {
+        "allow-lan": False, "bind-address": "127.0.0.1", "mode": "rule",
+        "log-level": "info" if access_log else "warning", "listeners": listeners,
+        "hosts": hosts or {}, "rules": ["MATCH,DIRECT"]})
+    return start(stack, [MIHOMO, "-d", directory, "-f", settings],
+                 access_log or directory / "fixture.log", [port] + ([socks_port] if socks_port is not None else []))
+
+
 def request(port, scheme, target, expected=True):
     result = subprocess.run(
         ["/usr/bin/curl", "--disable", "--silent", "--fail",
@@ -101,7 +118,7 @@ def request(port, scheme, target, expected=True):
 
 
 def main():
-    assert XRAY.is_file() and MIHOMO.is_file(), "Bundled engines missing"
+    assert MIHOMO.is_file(), "Bundled Mihomo missing"
     with tempfile.TemporaryDirectory(prefix="harbor-engine-smoke-") as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
         root.chmod(0o700)
@@ -110,28 +127,12 @@ def main():
         thread = threading.Thread(target=web.serve_forever, daemon=True)
         thread.start()
         stack.callback(web.shutdown)
-        remote, xhttp, xsocks, mhttp, msocks = free_ports(5)
+        remote, mhttp, msocks = free_ports(3)
         target = f"http://127.0.0.1:{web.server_port}/"
         credential = str(uuid.uuid4())
-        server_config = config(root / "server.json", {
-            "log": {"loglevel": "warning"},
-            "inbounds": [{"listen": "127.0.0.1", "port": remote, "protocol": "vless",
-                          "settings": {"clients": [{"id": credential}], "decryption": "none"}}],
-            "outbounds": [{"protocol": "freedom"}],
-        })
         def server():
-            return start(stack, [XRAY, "run", "-config", server_config], root / "server.log", [remote])
+            return start_vless_fixture(stack, root, remote, credential)
         upstream = server()
-        xconfig = config(root / "client.json", {
-            "log": {"loglevel": "warning"},
-            "inbounds": [
-                {"listen": "127.0.0.1", "port": xhttp, "protocol": "http"},
-                {"listen": "127.0.0.1", "port": xsocks, "protocol": "socks", "settings": {"udp": True}}],
-            "outbounds": [{"tag": "proxy", "protocol": "vless",
-                           "settings": {"vnext": [{"address": "127.0.0.1", "port": remote,
-                                                   "users": [{"id": credential, "encryption": "none"}]}]}}],
-        })
-        start(stack, [XRAY, "run", "-config", xconfig], root / "xray.log", [xhttp, xsocks])
         mconfig = config(root / "mihomo.json", {
             "port": mhttp, "socks-port": msocks, "bind-address": "127.0.0.1",
             "allow-lan": False, "mode": "rule", "log-level": "warning",
@@ -140,10 +141,10 @@ def main():
             "rules": ["MATCH,fixture"],
         })
         start(stack, [MIHOMO, "-d", root, "-f", mconfig], root / "mihomo.log", [mhttp, msocks])
-        routes = [(xhttp, "http"), (xsocks, "socks5h"), (mhttp, "http"), (msocks, "socks5h")]
+        routes = [(mhttp, "http"), (msocks, "socks5h")]
         for port, scheme in routes:
             request(port, scheme, target)
-        print("PASS: real Xray and Mihomo HTTP/SOCKS5 through controlled local VLESS server", flush=True)
+        print("PASS: real Mihomo HTTP/SOCKS5 through controlled local VLESS server", flush=True)
         stop(upstream)
         with Handler.lock:
             before = Handler.hits
@@ -151,11 +152,11 @@ def main():
             request(port, scheme, target, expected=False)
         with Handler.lock:
             assert Handler.hits == before, "Unexpected traffic reached the HTTP target"
-        print("PASS: upstream termination fails closed for all four proxy paths", flush=True)
+        print("PASS: upstream termination fails closed for both proxy paths", flush=True)
         upstream = server()
         for port, scheme in routes:
             request(port, scheme, target)
-        print("PASS: same upstream address restored; all four paths recover", flush=True)
+        print("PASS: same upstream address restored; both paths recover", flush=True)
     print("PASS: all fixture engines terminated and temporary configuration removed", flush=True)
 
 

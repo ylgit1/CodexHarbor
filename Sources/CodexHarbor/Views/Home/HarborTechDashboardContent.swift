@@ -798,7 +798,7 @@ struct HarborTechDashboardContent: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(proxy.running ? (proxy.selectedNode?.displayName ?? "当前节点") : "使用系统网络")
                         .font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                    Text(proxy.running ? (proxy.routingRules ? "规则模式" : "全局模式") : "Harbor 代理未启动")
+                    Text(proxy.running ? proxy.routingMode.title + "模式" : "Harbor 代理未启动")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)

@@ -130,13 +130,20 @@ public enum HarborSystemProxyNetworkSetup {
         var seen = Set<String>()
         return (baseline + automatic).filter { pattern in
             let normalized = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let domain = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "*."))
-            let wildcard = normalized.hasPrefix("*.") || normalized.hasPrefix(".")
-            guard forced.isEmpty || normalized != "*" else { return false }
-            return !forced.contains {
-                domain == $0 || domain.hasSuffix("." + $0) || (wildcard && $0.hasSuffix("." + domain))
-            } && seen.insert(normalized).inserted
+            return !forced.contains { conflictsWithForcedDomain(normalized, $0) } && seen.insert(normalized).inserted
         }
+    }
+
+    public static func forcedDomainConflicts(_ domains: [String], bypass: [String]) -> [String] {
+        let normalized = bypass.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        return domains.filter { domain in normalized.contains { conflictsWithForcedDomain($0, domain) } }
+    }
+
+    private static func conflictsWithForcedDomain(_ pattern: String, _ forced: String) -> Bool {
+        if pattern == "*" { return true }
+        let domain = pattern.trimmingCharacters(in: CharacterSet(charactersIn: "*."))
+        let wildcard = pattern.hasPrefix("*.") || pattern.hasPrefix(".")
+        return domain == forced || domain.hasSuffix("." + forced) || (wildcard && forced.hasSuffix("." + domain))
     }
 
     public static func restoreBypass(current: [String], original: [String], managed: [String]) -> [String] {

@@ -32,22 +32,28 @@ private struct AddressGroup: Identifiable, Sendable {
         }
         return groups
     }
+
+    func representative(previewID: String?, switchingID: String? = nil, activeID: String?) -> HarborProxyNode {
+        for id in [previewID, switchingID, activeID].compactMap({ $0 }) {
+            if let node = nodes.first(where: { $0.id == id }) { return node }
+        }
+        return nodes[0]
+    }
 }
 
-/// Compact, high-fidelity macOS proxy workspace.
-/// This view never starts background timers or probes unrelated nodes.
+/// Workspace for managing proxy subscriptions and connections.
 struct HarborProxyWorkspaceView: View {
     @ObservedObject var proxy: HarborProxyManager
-    @State private var groupID: String?
-    @State private var favoritesOnly = false
+    @State private var sourceSelection: CatalogSource?
     @State private var favorites: Set<String> = []
     @State private var keyword = ""
     @State private var category: NodeCategory = .all
     @State private var region = "全部"
     @State private var protocolFilter = "全部"
     @State private var latencyFilter = "全部"
+    @State private var sortOrder: NodeSort = .latency
     @State private var showUnavailable = true
-    @State private var batchScope: BatchScope = .filtered
+    @State private var batchScope: BatchScope = .current
     // The table keeps its last committed ordering while a batch is running.
     @State private var frozenLatencyResults: [String: HarborProxyProbeResult]?
     @State private var page = 1
@@ -55,18 +61,16 @@ struct HarborProxyWorkspaceView: View {
     @AppStorage("com.codexharbor.proxy.gridMode")
     private var gridMode = false
     @State private var editor: Editor?
+    @State private var showProxySettings = false
     @State private var subscriptionName = ""
     @State private var subscriptionURL = ""
     @State private var editingSubscriptionID: String?
     @State private var subscriptionError: String?
     @State private var editorSaving = false
+    @State private var subscriptionWork: SubscriptionWork?
+    @State private var listNotice: ListNotice?
+    @State private var reportingExitRefresh = false
     @State private var nodeLinks = ""
-    @State private var forcedDomainText = ""
-    @State private var forcedDomainError: String?
-    @State private var listenPortText = ""
-    @State private var listenPortError: String?
-    @State private var portUpdating = false
-    @State private var copiedProxyURL: String?
     // Hover highlights are owned by individual cells, not the entire workspace.
     @State private var previewNodeID: String?
     @State private var deletionTargetID: DeletionTarget?
@@ -105,11 +109,12 @@ struct HarborProxyWorkspaceView: View {
         var subscriptionCounts: [String: Int] = [:]
         var subscriptionProfileCounts: [String: Int] = [:]
         var subscriptionUsableCounts: [String: Int] = [:]
-        var allNodeCount = 0
+        var localNodeCount = 0
         var favoriteCount = 0
         var unavailableCount = 0
         var protocols: [String] = ["全部"]
         var regions: [String] = ["全部"]
+        var vpnGateRouteID: String?
 
         static var empty: Self { Self() }
     }
@@ -117,24 +122,49 @@ struct HarborProxyWorkspaceView: View {
     private struct DeletionTarget: Identifiable { let id: String }
     private struct RenameTarget: Identifiable { let id: String }
 
+    private struct SubscriptionWork {
+        let id: String
+        let title: String
+    }
+
+    private struct ListNotice: Identifiable {
+        let id = UUID()
+        let title: String
+        let icon: String
+        let tint: Color
+        var detail: String = ""
+    }
+
     private enum NodeCategory: String, CaseIterable, Sendable {
         case all = "全部"
         case residential = "住宅候选"
+        case homeBroadband = "家宽"
         case volunteer = "志愿节点"
-        case datacenter = "机房候选"
         case custom = "自定义"
     }
 
     private enum Editor: String, Identifiable {
-        case subscription, editSubscription, links, importChoice, routing, ports
+        case subscription, editSubscription, links, importChoice
         var id: String { rawValue }
     }
 
-    private enum BatchScope: String, CaseIterable, Identifiable {
-        case filtered = "筛选结果"
-        case source = "当前列表（全部）"
-        case selected = "选中的配置"
-        var id: Self { self }
+    private enum CatalogSource: Equatable, Sendable {
+        case subscription(String)
+        case favorites
+        case local
+    }
+
+    private enum BatchScope: String, CaseIterable {
+        case current = "当前列表"
+        case all = "全部"
+    }
+
+    private enum NodeSort: String, CaseIterable, Sendable {
+        case latency = "真实延迟"
+        case download = "下载速度"
+        case lastSuccess = "最近成功"
+        case name = "节点名称"
+        case region = "地区"
     }
 
     private let favoritesKey = HarborProxyManager.favoriteNodeIDsKey
@@ -149,47 +179,58 @@ struct HarborProxyWorkspaceView: View {
     private var protocols: [String] { catalog.protocols }
     private var regions: [String] { catalog.regions }
 
+    private var source: CatalogSource {
+        sourceSelection ?? (proxy.subscriptions.first.map { .subscription($0.id) } ?? .local)
+    }
+
+    private var groupID: String? {
+        if case .subscription(let id) = source { return id }
+        return nil
+    }
+
+    private var isVPNGateSource: Bool {
+        proxy.subscriptions.first { $0.id == groupID }
+            .flatMap { HarborProxyCommunitySource.matching($0.url) } == .vpnGate
+    }
+
     private struct CatalogFilter: Equatable, Sendable {
-        let groupID: String?
-        let favoritesOnly: Bool
+        let source: CatalogSource
         let keyword: String
         let category: NodeCategory
         let region: String
         let protocolFilter: String
         let latencyFilter: String
+        let sortOrder: NodeSort
         let showUnavailable: Bool
     }
 
     private struct CatalogInput: Sendable {
         let nodes: [HarborProxyNode]
         let results: [String: HarborProxyProbeResult]
+        let downloads: [String: HarborProxyDownloadObservation]
         let subscriptions: [HarborProxySubscription]
         let evidence: [String: HarborProxyNetworkEvidence]
         let serverLocations: [String: HarborProxyIPLocation]
         let exits: [String: HarborProxyExitLocation]
         let unknownExits: Set<String>
         let favorites: Set<String>
+        let previewNodeID: String?
         let scope: HarborProxyManager.MeasurementScope
         let filter: CatalogFilter
     }
 
     private var catalogFilter: CatalogFilter {
-        CatalogFilter(groupID: groupID, favoritesOnly: favoritesOnly, keyword: keyword,
+        CatalogFilter(source: source, keyword: keyword,
                       category: category, region: region, protocolFilter: protocolFilter,
-                      latencyFilter: latencyFilter, showUnavailable: showUnavailable)
+                      latencyFilter: latencyFilter, sortOrder: isVPNGateSource ? .latency : sortOrder,
+                      showUnavailable: showUnavailable)
     }
 
     private var batchNodes: [HarborProxyNode] {
-        guard let existing = catalog.filter, existing.groupID == groupID,
-              existing.favoritesOnly == favoritesOnly else { return [] }
+        guard let existing = catalog.filter, existing.source == source else { return [] }
         switch batchScope {
-        case .filtered: return existing == catalogFilter ? catalog.filteredNodes : []
-        case .source: return sourceGroupNodes
-        case .selected:
-            guard let previewNodeID, let node = sourceGroupNodes.first(where: { $0.id == previewNodeID }) else {
-                return []
-            }
-            return [node]
+        case .current: return existing == catalogFilter ? catalog.filteredNodes : []
+        case .all: return sourceGroupNodes
         }
     }
 
@@ -205,11 +246,6 @@ struct HarborProxyWorkspaceView: View {
 
     private var displayedProbeResults: [String: HarborProxyProbeResult] {
         proxy.latencyTesting ? (frozenLatencyResults ?? proxy.probeResults) : proxy.probeResults
-    }
-
-    private var title: String {
-        if let groupID { return proxy.subscriptions.first(where: { $0.id == groupID })?.name ?? "订阅节点" }
-        return favoritesOnly ? "我的收藏" : "全部节点"
     }
 
     /// Deliberately coalesce noisy progress publications (hundreds of results
@@ -235,33 +271,57 @@ struct HarborProxyWorkspaceView: View {
             }
             guard !Task.isCancelled else { return }
             refreshScheduler.needsRefresh = false
-            let input = CatalogInput(nodes: proxy.nodes, results: displayedProbeResults,
+            let input = CatalogInput(nodes: proxy.nodes, results: displayedProbeResults, downloads: proxy.downloadResults,
                                      subscriptions: proxy.subscriptions, evidence: proxy.nodeNetworkEvidence,
                                      serverLocations: proxy.nodeServerLocations, exits: proxy.nodeExitLocations,
                                      unknownExits: proxy.exitGeoUnrecognizedIDs, favorites: favorites,
+                                     previewNodeID: previewNodeID,
                                      scope: proxy.measurementScope, filter: catalogFilter)
             let worker = Task.detached(priority: .userInitiated) { Self.makeCatalog(input) }
             let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard !Task.isCancelled, let result else { return }
             catalog = result
             if region != "全部", !result.regions.contains(region) { region = "全部" }
+            if category != .all, result.categoryCounts[category] == nil { category = .all }
+            if protocolFilter != "全部", !result.protocols.contains(protocolFilter) { protocolFilter = "全部" }
         }
     }
 
     private func rebuildCatalog() { scheduleCatalogRefresh(debounce: false) }
 
+    nonisolated private static func protocolTitle(_ node: HarborProxyNode) -> String {
+        node.protocolName == "openvpn" ? "OpenVPN \(node.network.uppercased())" : node.protocolName.uppercased()
+    }
+
     nonisolated private static func makeCatalog(_ input: CatalogInput) -> CatalogPresentation? {
         let (nodes, results, favorites, scope) = (input.nodes, input.results, input.favorites, input.scope)
         let filter = input.filter
-        let usable = Set(nodes.compactMap { node in
-            results[node.id].map { $0.isUsable() && scope.accepts($0, for: node) } == true ? node.id : nil
-        })
         let sources = Dictionary(input.subscriptions.map {
             ($0.id, HarborProxyCommunitySource.matching($0.url))
         }, uniquingKeysWith: { first, _ in first })
         let query = filter.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         var snapshot = CatalogPresentation.empty
         snapshot.filter = filter
+        snapshot.vpnGateRouteID = scope.vpnGateDisplayRouteID
+        let isVPNGateSource: Bool
+        if case .subscription(let id) = filter.source {
+            isVPNGateSource = (sources[id] ?? nil) == .vpnGate
+        } else {
+            isVPNGateSource = false
+        }
+        let now = Date.now
+        var vpnGateCategories: [String: NodeCategory] = [:]
+        let displayNodes = nodes.filter { node in
+            guard (sources[node.subscriptionID] ?? nil) == .vpnGate ||
+                    (node.protocolName == "openvpn" && node.security.hasPrefix("vpngate-")) else { return true }
+            guard let kind = HarborVPNGateProbePolicy.candidateKind(
+                for: node, evidence: input.evidence[node.host], now: now) else { return false }
+            vpnGateCategories[node.id] = kind == .residential ? .homeBroadband : .volunteer
+            return true
+        }
+        let usable = Set(displayNodes.compactMap { node in
+            results[node.id].map { $0.isUsable(now: now) && scope.accepts($0, for: node) } == true ? node.id : nil
+        })
 
         // Coalesce identical connection configurations before grouping the
         // display by server address. Keep protocol variants available for probing.
@@ -272,16 +332,16 @@ struct HarborProxyWorkspaceView: View {
             return node.customName == nil ? 0 : 1
         }
         let sourceNodes = HarborProxyNodeDeduplication.coalesce(
-            nodes, withinSubscriptions: true, priority: priority
+            displayNodes, withinSubscriptions: true, priority: priority
         ).nodes
-        let allNodes = HarborProxyNodeDeduplication.coalesce(sourceNodes, priority: priority).nodes
         let favoriteNodes = HarborProxyNodeDeduplication.coalesce(
-            nodes.filter { favorites.contains($0.id) }, priority: priority
+            displayNodes.filter { favorites.contains($0.id) }, priority: priority
         ).nodes
+        let localNodes = sourceNodes.filter { $0.subscriptionID.isEmpty && !HarborIndependentWARP.isBuiltIn($0) }
         func addressCount(_ nodes: [HarborProxyNode]) -> Int {
             Set(nodes.map(ServerAddress.init)).count
         }
-        snapshot.allNodeCount = addressCount(allNodes)
+        snapshot.localNodeCount = addressCount(localNodes)
         snapshot.favoriteCount = addressCount(favoriteNodes)
         for (id, members) in Dictionary(grouping: sourceNodes, by: \.subscriptionID) {
             snapshot.subscriptionCounts[id] = addressCount(members)
@@ -291,10 +351,10 @@ struct HarborProxyWorkspaceView: View {
             )
         }
         let visibleSource: [HarborProxyNode]
-        if let groupID = filter.groupID {
-            visibleSource = sourceNodes.filter { $0.subscriptionID == groupID }
-        } else {
-            visibleSource = filter.favoritesOnly ? favoriteNodes : allNodes
+        switch filter.source {
+        case .subscription(let id): visibleSource = sourceNodes.filter { $0.subscriptionID == id }
+        case .favorites: visibleSource = favoriteNodes
+        case .local: visibleSource = localNodes
         }
         snapshot.sourceNodes = visibleSource
         snapshot.sourceAddressCount = addressCount(visibleSource)
@@ -302,33 +362,19 @@ struct HarborProxyWorkspaceView: View {
         var unavailable = Set<String>()
         var availableNodes: [HarborProxyNode] = []
         for node in visibleSource {
-            let kind: NodeCategory
-            switch sources[node.subscriptionID] ?? nil {
-            case .vpnGate:
-                if node.security == "vpngate-datacenter" {
-                    kind = .datacenter
-                } else {
-                    switch input.evidence[node.host].flatMap({ $0.isFresh() ? $0.kind : nil }) {
-                    case .residential: kind = .residential
-                    case .hosting: kind = .datacenter
-                    default: kind = .volunteer
-                    }
-                }
-            case .none: kind = .custom
-            default: kind = .residential
-            }
+            let kind = vpnGateCategories[node.id] ?? ((sources[node.subscriptionID] ?? nil) == nil ? .custom : .residential)
             snapshot.categoryByID[node.id] = kind
             categoryAddresses[kind, default: []].insert(ServerAddress(node))
             if results[node.id].map({ $0.isConfirmedUnavailable && scope.accepts($0, for: node) }) == true {
                 unavailable.insert(node.id)
                 snapshot.unavailableCount += 1
-                if !filter.showUnavailable { continue }
+                if !filter.showUnavailable, vpnGateCategories[node.id] == nil { continue }
             }
             availableNodes.append(node)
         }
         snapshot.categoryCounts = categoryAddresses.mapValues(\.count)
         snapshot.protocols = ["全部"] +
-            Array(Set(availableNodes.map { $0.protocolName.uppercased() })).sorted()
+            Array(Set(availableNodes.map(protocolTitle))).sorted()
         let categoryIndex = snapshot.categoryByID
         let categoryNodes = availableNodes.filter {
             filter.category == .all || categoryIndex[$0.id] == filter.category
@@ -366,11 +412,27 @@ struct HarborProxyWorkspaceView: View {
         snapshot.regions = ["全部"] + priority.filter(names.contains)
             + names.subtracting(Set(priority)).sorted()
 
+        let vpnGateDelays = Dictionary(uniqueKeysWithValues: categoryNodes.compactMap { node -> (String, Int)? in
+            guard vpnGateCategories[node.id] != nil,
+                  let delay = HarborVPNGateProbePolicy.lastMeasuredLatency(results[node.id], on: scope.vpnGateDisplayRouteID)
+            else { return nil }
+            return (node.id, delay)
+        })
         let candidates = categoryNodes.filter { node in
             if filter.region != "全部" && nodeRegions[node.id] != filter.region { return false }
-            if filter.protocolFilter != "全部" && node.protocolName.uppercased() != filter.protocolFilter { return false }
-            if filter.latencyFilter != "全部" {
-                guard usable.contains(node.id), let delay = results[node.id]?.milliseconds else { return false }
+            if filter.protocolFilter != "全部" && protocolTitle(node) != filter.protocolFilter { return false }
+            if filter.latencyFilter == "未测速" {
+                guard results[node.id]?.realTested != true else { return false }
+            } else if filter.latencyFilter == "待复测" {
+                guard results[node.id]?.realTested == true, !usable.contains(node.id),
+                      !unavailable.contains(node.id) else { return false }
+            } else if filter.latencyFilter == "不可用" {
+                guard unavailable.contains(node.id) else { return false }
+            } else if filter.latencyFilter != "全部" {
+                let delay = vpnGateCategories[node.id] == nil
+                    ? (usable.contains(node.id) ? results[node.id]?.milliseconds : nil)
+                    : vpnGateDelays[node.id]
+                guard let delay else { return false }
                 if filter.latencyFilter == "快速" &&
                     delay >= HarborProxyLatencyPolicy.goodUpperBoundMilliseconds { return false }
                 if filter.latencyFilter == "一般" &&
@@ -387,11 +449,43 @@ struct HarborProxyWorkspaceView: View {
                 node.protocolName.localizedCaseInsensitiveContains(query)
         }
         snapshot.filteredNodes = candidates
-        snapshot.shownGroups = AddressGroup.group(
-            HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(candidates, results: results.filter {
-                usable.contains($0.key) || ($0.value.isConfirmedUnavailable && unavailable.contains($0.key))
-            })
-        )
+        let latencyOrdered = HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(candidates, results: results.filter {
+            if vpnGateCategories[$0.key] != nil { return vpnGateDelays[$0.key] != nil }
+            return usable.contains($0.key) || ($0.value.isConfirmedUnavailable && unavailable.contains($0.key))
+        })
+        let ordered: [HarborProxyNode]
+        switch filter.sortOrder {
+        case .latency: ordered = latencyOrdered
+        case .download:
+            let keyed = latencyOrdered.map { node in
+                let result = input.downloads[node.id].flatMap { scope.accepts($0, for: node) ? $0 : nil }
+                return (node, result?.mebibytesPerSecond ?? -1)
+            }
+            ordered = keyed.sorted { $0.1 > $1.1 }.map(\.0)
+        case .lastSuccess:
+            let keyed = latencyOrdered.map { node in
+                let result = results[node.id].flatMap { scope.accepts($0, for: node) ? $0 : nil }
+                let date = result?.lastSuccessfulAt ?? (result?.succeeded == true ? result?.effectiveRealCheckedAt : nil)
+                return (node, date ?? .distantPast)
+            }
+            ordered = keyed.sorted { $0.1 > $1.1 }.map(\.0)
+        case .name: ordered = latencyOrdered.sorted {
+            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
+        }
+        case .region: ordered = latencyOrdered.sorted {
+            (nodeRegions[$0.id] ?? "").localizedStandardCompare(nodeRegions[$1.id] ?? "") == .orderedAscending
+        }
+        }
+        let groups = AddressGroup.group(ordered)
+        if isVPNGateSource {
+            // The chosen variant owns the number shown on the card.
+            snapshot.shownGroups = groups.map { group in
+                let representative = group.representative(previewID: input.previewNodeID, activeID: scope.activeID)
+                return (group, vpnGateDelays[representative.id] ?? Int.max)
+            }.sorted { $0.1 < $1.1 }.map(\.0)
+        } else {
+            snapshot.shownGroups = groups
+        }
         return snapshot
     }
 
@@ -414,6 +508,11 @@ struct HarborProxyWorkspaceView: View {
             await proxy.bootstrap()
             await proxy.refreshCommunitySourcesIfNeeded()
         }
+        .task(id: listNotice?.id) {
+            guard listNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            if !Task.isCancelled { listNotice = nil }
+        }
         .onAppear {
             favorites = Set(UserDefaults.standard.stringArray(forKey: favoritesKey) ?? [])
             rebuildCatalog()
@@ -424,10 +523,16 @@ struct HarborProxyWorkspaceView: View {
             scheduleCatalogRefresh()
         }
         .onReceive(proxy.$activeNodeID) { _ in scheduleCatalogRefresh() }
+        .onReceive(proxy.$automaticMemberID) { _ in scheduleCatalogRefresh() }
+        .onReceive(proxy.$downloadResults) { _ in scheduleCatalogRefresh() }
+        .onReceive(proxy.$vpnGateConnectionPreference) { _ in scheduleCatalogRefresh() }
+        .onReceive(proxy.$ordinaryProbeTarget) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$healthy) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$probeNetworkChangedAt) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$subscriptions) { _ in scheduleCatalogRefresh() }
-        .onReceive(proxy.$probeResults) { _ in scheduleCatalogRefresh() }
+        .onReceive(proxy.$probeResults) { _ in
+            if !proxy.latencyTesting { scheduleCatalogRefresh() }
+        }
         .onReceive(proxy.$nodeServerLocations) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$nodeExitLocations) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$exitGeoUnrecognizedIDs) { _ in scheduleCatalogRefresh() }
@@ -436,15 +541,22 @@ struct HarborProxyWorkspaceView: View {
 
     private func observeFilterChanges<Content: View>(_ content: Content) -> some View {
         content
-        .onChange(of: groupID) { _, _ in rebuildCatalog() }
-        .onChange(of: favoritesOnly) { _, _ in rebuildCatalog() }
+        .onChange(of: source) { _, _ in
+            resetFilters()
+            rebuildCatalog()
+        }
         .onChange(of: favorites) { _, _ in rebuildCatalog() }
         .onChange(of: showUnavailable) { _, _ in rebuildCatalog() }
+        .onChange(of: previewNodeID) { _, _ in
+            if isVPNGateSource { rebuildCatalog() }
+        }
+        .onChange(of: sortOrder) { _, _ in
+            page = 1
+            rebuildCatalog()
+        }
         .onChange(of: proxy.subscriptions.map(\.id)) { _, ids in
-            if let groupID, !ids.contains(groupID) {
-                self.groupID = nil
-                favoritesOnly = false
-                resetFilters()
+            if case .subscription(let id) = sourceSelection, !ids.contains(id) {
+                sourceSelection = nil
             }
         }
         .onChange(of: keyword) { _, _ in
@@ -485,8 +597,13 @@ struct HarborProxyWorkspaceView: View {
             }
             rebuildCatalog()
         }
+        .onChange(of: proxy.exitGeoUpdating) { _, updating in
+            if !updating, reportingExitRefresh {
+                reportingExitRefresh = false
+                showExitRefreshNotice()
+            }
+        }
         .onChange(of: pageSize) { _, _ in page = 1 }
-        .onChange(of: proxy.localPort) { _, _ in copiedProxyURL = nil }
         .onChange(of: proxy.nodeServerLocations) { _, _ in
             if region != "全部" && !regions.contains(region) { region = "全部" }
         }
@@ -498,6 +615,7 @@ struct HarborProxyWorkspaceView: View {
     private func presentSheets<Content: View>(_ content: Content) -> some View {
         content
         .sheet(item: $editor) { mode in editorSheet(mode) }
+        .sheet(isPresented: $showProxySettings) { HarborProxySettingsSheet(proxy: proxy) }
         .sheet(item: $renameTarget) { target in
             if let node = proxy.nodes.first(where: { $0.id == target.id }) {
                 HarborRenameDialog(
@@ -542,7 +660,7 @@ struct HarborProxyWorkspaceView: View {
                                     return
                                 }
                             }
-                            if proxy.removeSubscription(id) {
+                            if await proxy.removeSubscription(id) {
                                 deletionTargetID = nil
                             } else {
                                 deletionError = proxy.detail
@@ -567,8 +685,7 @@ struct HarborProxyWorkspaceView: View {
             configurationNotice
             HStack(alignment: .top, spacing: 11) {
                 subscriptionSidebar.frame(width: sidebarWidth)
-                nodeTable(compact: compact, showRegion: tableWidth >= 600,
-                          narrow: tableWidth < 940, compactActions: tableWidth < 600)
+                nodeTable(compact: compact, showRegion: tableWidth >= 600, compactActions: tableWidth < 630)
                     .frame(width: tableWidth)
                     .frame(maxHeight: .infinity)
             }
@@ -595,9 +712,25 @@ struct HarborProxyWorkspaceView: View {
                     else { Task { await proxy.retryConfigurationLoad() } }
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.orange, prominence: .secondary))
+                Button("后台运行权限") { proxy.openLoginItemSettings() }
+                    .buttonStyle(HarborActionButtonStyle(tint: HarborColors.orange, prominence: .secondary))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 4)
+        }
+        if let warning = proxy.systemRoutingWarning {
+            Label(warning, systemImage: "exclamationmark.triangle")
+                .font(.system(size: 11))
+                .foregroundStyle(HarborColors.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+        }
+        if proxy.residentCatalogPending {
+            Label("节点列表已保存，等待同步到运行中的内核", systemImage: "arrow.triangle.2.circlepath")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
         }
     }
 
@@ -607,9 +740,6 @@ struct HarborProxyWorkspaceView: View {
                 Text("网络代理")
                     .font(.system(size: 20, weight: .bold, design: .rounded))
                     .tracking(-0.5)
-                Text("内置 WARP 无订阅连接，也可管理现有节点")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
             HStack(spacing: 9) {
@@ -651,6 +781,7 @@ struct HarborProxyWorkspaceView: View {
     private var proxyStateColor: Color {
         if proxy.requiresRecovery { return HarborColors.red }
         if visibleSwitchingNodeID != nil { return HarborColors.orange }
+        if proxy.mihomoWaitingForNode { return HarborColors.blue }
         if proxy.running && !proxy.healthy { return HarborColors.orange }
         if proxy.running && proxy.activeNodeID != nil && proxy.systemManaged { return HarborColors.green }
         if proxy.running { return HarborColors.blue }
@@ -659,61 +790,64 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private var headerNode: HarborProxyNode? {
-        if proxy.running { return proxy.activeNode }
+        if proxy.running { return proxy.automaticSelected ? proxy.automaticMember : proxy.activeNode }
         if let id = visibleSwitchingNodeID { return proxy.nodes.first { $0.id == id } }
         return proxy.selectedNode
     }
 
     private var proxyNodeTitle: String {
-        headerNode?.displayName ?? (proxy.running ? "实际运行节点未识别" : "未选择代理节点")
-    }
-
-    private var proxyConnectionType: HarborProxyConnectionType? {
-        guard let node = headerNode else { return nil }
-        return HarborProxyConnectionType.classify(
-            node: node,
-            subscription: proxy.subscriptions.first { $0.id == node.subscriptionID },
-            evidence: proxy.networkEvidence(for: node)
-        )
+        if proxy.automaticSelected, let member = proxy.automaticMember { return "自动选点 · \(member.displayName)" }
+        if proxy.automaticSelected || visibleSwitchingNodeID == HarborMihomoCatalog.automaticSelectionID { return "自动选点" }
+        if proxy.mihomoWaitingForNode { return "Mihomo 就绪" }
+        return headerNode?.displayName ?? (proxy.running ? "实际运行节点未识别" : "未选择代理节点")
     }
 
     private var proxyConnectionStatus: String {
         if proxy.requiresRecovery { return "请先恢复系统代理设置，避免网络异常" }
+        if proxy.connectionPhase == .recovering && !proxy.configurationLoaded { return proxy.detail }
         if !proxy.configurationLoaded {
             return proxy.configurationLoadError == nil ? "正在读取代理配置…" : "代理配置暂不可读取"
         }
         if proxy.connectionPhase == .offline { return "网络离线 · 暂停恢复" }
         if proxy.connectionPhase == .recovering { return "正在恢复当前节点" }
         if proxy.connectionPhase == .stopping { return "正在停止并回收代理资源" }
-        if proxy.connectionPhase == .failed && proxy.running { return proxy.status }
+        if proxy.connectionPhase == .failed { return proxy.running ? proxy.status : proxy.detail }
         if let id = visibleSwitchingNodeID {
             let requested = proxy.nodes.first { $0.id == id }?.displayName ?? "新节点"
-            return "正在验证：\(requested)"
+            return "正在切换到 \(requested)"
         }
-        if proxy.running && proxy.checkingConnectivity {
-            return "正在连接 · 本地端口已就绪，检测真实网络中"
-        }
+        if let failure = proxy.lastSwitchFailure { return failure }
+        if proxy.mihomoWaitingForNode { return "请选择节点连接" }
+        if proxy.connectionPhase == .preparing { return "正在启动 Mihomo…" }
+        if checkingNewConnection { return "正在验证连接" }
+        if proxy.running && !proxy.healthy && proxy.detail.hasPrefix("当前代理不可用") { return proxy.detail }
         if proxy.running && proxy.activeNodeID == HarborIndependentWARP.nodeID,
            !proxy.healthy {
             return "WARP 出口验证未通过 · " + proxy.detail
         }
-        if proxy.running && !proxy.healthy { return "连接异常 · 真实网络检测未通过" }
+        if proxy.automaticSelected && proxy.automaticCandidateCount == 0 { return "自动组暂时没有可用候选" }
+        if proxy.running && !proxy.healthy {
+            return proxy.residentConnectivitySummary ?? "代理出网待确认"
+        }
         if proxy.running && proxy.activeNodeID != nil && proxy.systemManaged {
-            return "已连接 · macOS 系统代理已接管"
+            return "已连接 · 系统代理"
         }
         if proxy.running {
             if proxy.detail.hasPrefix("本地节点已连接，但系统代理未接管") {
                 return proxy.detail
             }
-            return "已连接 · 尚未接管 macOS 系统代理"
+            return "已连接 · 仅本地代理"
         }
         if proxy.busy { return "正在处理代理配置…" }
         return headerNode == nil ? "未连接 · 请先添加或选择节点" : "未连接 · 点击下方节点开始使用"
     }
 
+    private var checkingNewConnection: Bool {
+        proxy.running && !proxy.healthy && proxy.checkingConnectivity
+    }
+
     private var proxyLatencyText: String? {
-        if visibleSwitchingNodeID != nil { return "切换中" }
-        if proxy.running && proxy.checkingConnectivity { return "检测中" }
+        if visibleSwitchingNodeID != nil || checkingNewConnection { return nil }
         guard let node = headerNode,
               let result = proxy.probeResults[node.id],
               let latency = result.milliseconds else {
@@ -725,26 +859,9 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private var proxyLatencyColor: Color {
-        if visibleSwitchingNodeID != nil || (proxy.running && proxy.checkingConnectivity) {
-            return HarborColors.orange
-        }
         guard let node = headerNode,
               let latency = proxy.probeResults[node.id]?.milliseconds else { return .secondary }
         return latencyColor(latency)
-    }
-
-    private func exitEvidenceLabel(_ evidence: HarborProxyNetworkEvidence) -> String {
-        let kind: String
-        switch evidence.kind {
-        case .residential: kind = "住宅候选"
-        case .cellular: kind = "移动网络候选"
-        case .hosting: kind = "机房候选"
-        case .other, .unknown: kind = "未知"
-        }
-        let confidence = evidence.confidence == .corroborated ? "多源一致"
-            : evidence.confidence == .conflicting ? "证据冲突"
-            : evidence.confidence == .singleSource ? "单源" : "待验证"
-        return "出口类型 \(kind) · \(confidence)"
     }
 
     private var currentNode: some View {
@@ -773,119 +890,49 @@ struct HarborProxyWorkspaceView: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    if let connectionType = proxyConnectionType {
-                        Text("连接类型：\(connectionType.title)")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(HarborColors.blue)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(HarborColors.blue.opacity(0.08), in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .help(connectionType.detail)
-                            .accessibilityLabel("连接类型：\(connectionType.title)")
-                    }
                     Circle().fill(proxyStateColor).frame(width: 6, height: 6)
                     Text(proxyConnectionStatus)
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(proxy.lastSwitchFailure == nil ? Color.secondary : HarborColors.orange)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    if proxy.activeNodeID == HarborIndependentWARP.nodeID,
-                       let exitIP = proxy.warpExitIP, proxy.healthy {
-                        Text("出口 \(exitIP)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(HarborColors.green)
-                    }
-                }
-                if proxy.running, let node = proxy.activeNode {
-                    HStack(spacing: 8) {
-                        if let entry = proxy.entranceLocation(for: node)?.ip {
-                            Text("入口 \(entry)")
-                        }
-                        if let exit = proxy.currentVerifiedExitIP {
-                            Text("出口 \(exit)")
-                        } else if proxy.healthy {
-                            Text("出口 IP 待识别")
-                        }
-                        if let evidence = proxy.exitNetworkEvidence(for: node) {
-                            Text(exitEvidenceLabel(evidence))
-                                .help("证据来源：\(evidence.sources?.joined(separator: ", ") ?? "历史记录")")
-                        } else if proxy.healthy {
-                            Text("出口类型待识别")
-                        }
-                        if let checkedAt = proxy.lastSuccessfulHealthCheckAt {
-                            Text("最近成功 \(checkedAt, style: .time)")
-                        }
-                    }
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                        .help(proxyConnectionStatus)
                 }
             }
             Spacer(minLength: 12)
-            VStack(alignment: .trailing, spacing: 3) {
-                if proxy.running, let port = proxy.localPort {
-                    proxyAddressRow(label: "HTTP", port: port,
-                                    url: "http://127.0.0.1:\(port)")
-                    proxyAddressRow(label: "SOCKS5", port: port + 1,
-                                    url: "socks5://127.0.0.1:\(port + 1)")
-                } else {
-                    Text(verbatim: "预设 HTTP \(String(proxy.configuredHTTPPort)) · SOCKS5 \(String(proxy.configuredHTTPPort + 1))")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-            }
-            Button {
-                listenPortText = String(proxy.configuredHTTPPort)
-                listenPortError = nil
-                editor = .ports
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 12.5))
-                    .frame(width: 29, height: 30)
-            }
-            .disabled(!proxy.configurationLoaded || proxy.busy || portUpdating)
-            .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 7))
-            .help("设置固定代理监听端口，默认 HTTP 18080 / SOCKS5 18081")
-            if proxy.running && proxy.healthy && !proxy.systemManaged {
-                Button {
-                    Task { await proxy.enableSystemProxy(interactive: true) }
-                } label: {
-                    Label("接管系统代理", systemImage: "network.badge.shield.half.filled")
-                }
-                .buttonStyle(HarborActionButtonStyle(tint: HarborColors.green, prominence: .secondary))
-                .disabled(proxy.busy)
-                .help("将已验证的当前节点设置为 macOS HTTP、HTTPS 与 SOCKS5 系统代理")
-            }
-            if !proxy.running && !proxy.requiresRecovery &&
+            if proxy.canSelectAutomatic { automaticDropdown }
+            if (!proxy.running || proxy.mihomoWaitingForNode) && !proxy.requiresRecovery &&
+               proxy.connectionPhase != .preparing &&
                visibleSwitchingNodeID == nil && proxy.configurationLoaded {
                 Button {
                     Task { await proxy.activate(HarborIndependentWARP.nodeID) }
                 } label: {
-                    Label("WARP 一键连接", systemImage: "bolt.horizontal.circle")
+                    Label(proxy.hasImportedWARPProfile ? "WARP WireGuard" : "WARP 一键连接",
+                          systemImage: "bolt.horizontal.circle")
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.green, prominence: .secondary))
                 .disabled(proxy.busy || !proxy.mihomoInstalled)
-                .help("无需订阅节点；注册并验证 WARP 真实出口及外部 HTTPS 后才接管系统代理")
+                .help(proxy.hasImportedWARPProfile ? "复用已导入配置，不重新注册；独立验证真实 WARP 出口"
+                    : "使用现有 MASQUE 兼容模式")
             }
+            Button { showProxySettings = true } label: {
+                Label("代理设置", systemImage: "gearshape")
+            }
+            .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
+            .fixedSize()
             if proxy.running || proxy.requiresRecovery || visibleSwitchingNodeID != nil {
                 Button {
                     Task { await proxy.clearProxy(interactive: true) }
                 } label: {
-                    Label(visibleSwitchingNodeID != nil ? "停止切换" : "清理代理", systemImage: "stop.circle")
+                    Label(proxy.requiresRecovery ? "恢复代理设置" : (proxy.mihomoWaitingForNode ? "停止内核" : "断开"),
+                          systemImage: "stop.circle")
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.red, prominence: .secondary))
                 .help("取消正在进行的切换，恢复 Harbor 接管前的系统代理设置，并停止 Harbor 的连接")
             } else {
                 Button {
-                    if proxy.subscriptions.isEmpty && proxy.nodes.isEmpty {
+                    if proxy.subscriptions.isEmpty && catalog.localNodeCount == 0 {
                         editor = .subscription
                     } else {
-                        if groupID == nil && favorites.isEmpty {
-                            groupID = proxy.subscriptions.first?.id
-                            favoritesOnly = groupID == nil
-                        }
                         resetFilters()
                         nodeSearchFocused = true
                     }
@@ -898,33 +945,10 @@ struct HarborProxyWorkspaceView: View {
             }
         }
         .padding(.horizontal, 18)
-        .frame(height: 66)
+        .frame(height: 60)
         .background(HarborColors.cardBackground,
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(HarborColors.cardBorder))
-    }
-
-    private func proxyAddressRow(label: String, port: Int, url: String) -> some View {
-        HStack(spacing: 5) {
-            Text(verbatim: "\(label) 127.0.0.1:\(String(port))")
-                .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Button {
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(url, forType: .string)
-                copiedProxyURL = url
-            } label: {
-                Image(systemName: copiedProxyURL == url ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(copiedProxyURL == url ? HarborColors.green : HarborColors.blue)
-                    .frame(width: 23, height: 21)
-            }
-            .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 5))
-            .help(copiedProxyURL == url ? "已复制 \(url)" : "复制 \(url)")
-            .accessibilityLabel("复制 \(label) 代理地址")
-        }
     }
 
     private var subscriptionSidebar: some View {
@@ -955,7 +979,7 @@ struct HarborProxyWorkspaceView: View {
                         }
                         .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue,
                                                              prominence: .secondary))
-                        .disabled(proxy.busy || proxy.latencyTesting)
+                        .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting)
                         .help("添加公开候选来源；不会自动连接或更改系统代理")
                     }
                 }
@@ -969,6 +993,7 @@ struct HarborProxyWorkspaceView: View {
                     subscriptionActionLabel("新增", icon: "plus", tint: HarborColors.blue)
                 }
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
+                .disabled(subscriptionWork != nil)
                 .help("新增订阅或节点")
                 .accessibilityLabel("新增订阅或节点链接")
                 Button {
@@ -979,7 +1004,7 @@ struct HarborProxyWorkspaceView: View {
                 } label: {
                     subscriptionActionLabel("编辑", icon: "pencil", tint: HarborColors.blue)
                 }
-                .disabled(groupID == nil || proxy.busy || proxy.latencyTesting)
+                .disabled(groupID == nil || subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting)
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
                 .help(groupID == nil ? "先在左侧选择要编辑的订阅"
                       : (proxy.busy || proxy.latencyTesting
@@ -987,15 +1012,15 @@ struct HarborProxyWorkspaceView: View {
                 .accessibilityLabel("编辑当前订阅")
                 Button {
                     if let groupID {
-                        Task { await proxy.refreshCommunitySubscription(groupID) }
+                        refreshList(groupID, title: "正在更新订阅")
                     }
                 } label: {
                     subscriptionActionLabel("更新", icon: "arrow.clockwise", tint: HarborColors.blue)
                 }
-                .disabled(groupID == nil || proxy.busy || proxy.latencyTesting)
+                .disabled(groupID == nil || subscriptionWork != nil || !proxy.canRefreshSubscription || (isVPNGateSource && proxy.latencyTesting))
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
                 .help(groupID == nil ? "请先选择需要更新的订阅"
-                      : (proxy.busy || proxy.latencyTesting
+                      : (!proxy.canRefreshSubscription
                          ? "请等待当前代理操作完成" : "更新选中订阅的节点"))
                 .accessibilityLabel("刷新当前订阅")
                 Button {
@@ -1004,24 +1029,20 @@ struct HarborProxyWorkspaceView: View {
                     subscriptionActionLabel("删除", icon: "trash", tint: HarborColors.red)
                 }
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.red, cornerRadius: 8))
-                .disabled(groupID == nil || proxy.busy || proxy.latencyTesting)
+                .disabled(groupID == nil || subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting)
                 .help(groupID == nil ? "先选择需要删除的订阅" : "删除当前选中的订阅")
                 .accessibilityLabel("删除当前订阅")
             }
             .padding(.horizontal, 15)
             .padding(.bottom, 5)
 
-            groupButton("全部节点", icon: "square.stack.3d.up", count: catalog.allNodeCount,
-                        selected: groupID == nil && !favoritesOnly) {
-                groupID = nil
-                favoritesOnly = false
-                resetFilters()
+            groupButton("我的收藏", icon: "star", count: catalog.favoriteCount, selected: source == .favorites) {
+                sourceSelection = .favorites
             }
-            groupButton("我的收藏", icon: "star", count: catalog.favoriteCount,
-                        selected: groupID == nil && favoritesOnly) {
-                groupID = nil
-                favoritesOnly = true
-                resetFilters()
+            if catalog.localNodeCount > 0 {
+                groupButton("手动添加", icon: "link", count: catalog.localNodeCount, selected: source == .local) {
+                    sourceSelection = .local
+                }
             }
             Rectangle()
                 .fill(HarborColors.cardBorder)
@@ -1040,66 +1061,6 @@ struct HarborProxyWorkspaceView: View {
             .scrollIndicators(.never)
             .frame(minHeight: 0, maxHeight: .infinity)
 
-            if proxy.configurationLoaded && (!proxy.coreInstalled || !proxy.mihomoInstalled) {
-                VStack(alignment: .leading, spacing: 7) {
-                    Text(proxy.installingCore ? "正在恢复内核…" : "代理内核尚未全部就绪")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                    Button {
-                        Task { await proxy.installBundledXray() }
-                    } label: {
-                        Label(proxy.installingCore ? "恢复中…" : "从安装包修复内核",
-                              systemImage: "shippingbox")
-                    }
-                    .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-                    .disabled(proxy.busy || proxy.installingCore || proxy.requiresRecovery || proxy.running)
-                    Text(proxy.detail.isEmpty ? "无需网络，也不需要预先安装 v2rayN" : proxy.detail)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 13)
-                .padding(.vertical, 9)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(HarborColors.cardBorder).frame(height: 1)
-                }
-            }
-            HStack(spacing: 4) {
-                Text("代理路由")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Picker("代理路由", selection: Binding(get: { proxy.routingRules }, set: { value in
-                    guard proxy.routingRules != value else { return }
-                    proxy.routingRules = value
-                    Task { await proxy.reapplyRouting() }
-                })) {
-                    Text("规则").tag(true)
-                    Text("全局").tag(false)
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .frame(width: 83)
-                .disabled(proxy.busy || proxy.requiresRecovery)
-                .help("规则模式默认直连国内和局域网；全局模式默认代理外部网络。切换时会验证新规则。")
-                Button {
-                    forcedDomainText = proxy.forcedProxyDomains.joined(separator: "\n")
-                    forcedDomainError = nil
-                    editor = .routing
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12))
-                        .frame(width: 27, height: 28)
-                }
-                .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 7))
-                .help("配置强制代理站点（默认 Gitee），可添加不允许直连的域名")
-                .accessibilityLabel("编辑强制代理站点")
-            }
-            .padding(.horizontal, 13)
-            .padding(.vertical, 10)
-            .overlay(alignment: .top) {
-                Rectangle().fill(HarborColors.cardBorder).frame(height: 1)
-            }
         }
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .background(HarborColors.cardBackground,
@@ -1165,9 +1126,7 @@ struct HarborProxyWorkspaceView: View {
         // One full-width clickable surface. The count belongs inside the
         // Button's hit area, so hover, selection and press never stop halfway.
         return Button {
-            groupID = item.id
-            favoritesOnly = false
-            resetFilters()
+            sourceSelection = .subscription(item.id)
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: ["doc.text", "airplane", "shippingbox", "square.stack.3d.up"][index % 4])
@@ -1181,7 +1140,11 @@ struct HarborProxyWorkspaceView: View {
                         .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    if HarborProxyCommunitySource.matching(item.url) != nil {
+                    if HarborProxyCommunitySource.matching(item.url) == .vpnGate {
+                        Text("\(count) 个候选地址")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    } else if HarborProxyCommunitySource.matching(item.url) != nil {
                         Text("\(count) 候选地址 · \(usable) 可用")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
@@ -1191,6 +1154,20 @@ struct HarborProxyWorkspaceView: View {
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                    }
+                    if let usage = item.usage {
+                        let remaining = usage.remainingBytes.map {
+                            "剩余 " + ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                        }
+                        let expiry = usage.expiresAt.map { "到期 " + $0.formatted(date: .abbreviated, time: .omitted) }
+                        let summary = [remaining, expiry].compactMap { $0 }.joined(separator: " · ")
+                        if !summary.isEmpty {
+                            Text(summary)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .help(summary)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1224,8 +1201,8 @@ struct HarborProxyWorkspaceView: View {
         .contextMenu {
             Button("编辑订阅") { beginEditingSubscription(item) }
                 .disabled(proxy.busy || proxy.latencyTesting)
-            Button("更新订阅") { Task { await proxy.refreshCommunitySubscription(item.id) } }
-                .disabled(proxy.busy || proxy.latencyTesting)
+            Button("更新订阅") { refreshList(item.id, title: "正在更新订阅") }
+                .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting)
             Button("删除订阅", role: .destructive) {
                 requestSubscriptionDeletion(item.id)
             }
@@ -1252,7 +1229,8 @@ struct HarborProxyWorkspaceView: View {
                     .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue,
                                                                     cornerRadius: 7))
                     .accessibilityAddTraits(category == choice ? .isSelected : [])
-                    .help(choice == .residential
+                    .help(choice == .homeBroadband ? "入口网络已识别为家宽"
+                          : choice == .residential
                           ? "上游住宅标签或公开网络数据标记的家宽入口候选；并非纯净出口保证，真实测速通过后才算可用"
                           : (choice == .volunteer
                              ? "VPN Gate 志愿节点，未确认家宽入口，不冒充纯净住宅 IP"
@@ -1265,22 +1243,43 @@ struct HarborProxyWorkspaceView: View {
         .frame(height: 34)
     }
 
-    @ViewBuilder
-    private func regionBar(narrow: Bool, compactActions: Bool) -> some View {
-        if narrow {
-            VStack(spacing: 0) {
-                regionFilters.frame(height: 38)
-                regionActions(narrow: true, compact: compactActions)
-                    .frame(height: 40)
+    private func regionBar(compactActions: Bool) -> some View {
+        VStack(spacing: 0) {
+            regionFilters.frame(height: 38)
+            if compactActions && isVPNGateSource {
+                HStack(spacing: 6) {
+                    vpnGateActions
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
             }
-        } else {
-            HStack(spacing: 7) {
-                regionFilters
-                regionActions(narrow: false, compact: false)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .frame(height: 40)
+            measurementFilters
+            regionActions(compact: compactActions)
         }
+        .padding(.bottom, 5)
+    }
+
+    private var measurementFilters: some View {
+        let states = ["全部", "快速", "一般", "较慢"] + (isVPNGateSource ? [] : ["未测速", "待复测", "不可用"])
+        return HStack(spacing: 8) {
+            HarborProxyDropdown(title: protocolFilter == "全部" ? "协议" : protocolFilter,
+                choices: protocols.map { .init(id: $0, title: $0) },
+                selection: protocolFilter) { protocolFilter = $0 }
+            HarborProxyDropdown(title: latencyFilter == "全部" ? "测速状态" : latencyFilter,
+                choices: states.map {
+                    .init(id: $0, title: $0)
+                }, selection: latencyFilter) { latencyFilter = $0 }
+            if !isVPNGateSource {
+                HarborProxyDropdown(title: sortOrder.rawValue,
+                    choices: NodeSort.allCases.map { .init(id: $0.rawValue, title: $0.rawValue) },
+                    selection: sortOrder.rawValue) { if let value = NodeSort(rawValue: $0) { sortOrder = value } }
+                    .accessibilityLabel("节点排序")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 5)
     }
 
     private var regionFilters: some View {
@@ -1327,47 +1326,67 @@ struct HarborProxyWorkspaceView: View {
         .frame(minWidth: 0, maxWidth: .infinity)
     }
 
-    private func regionActions(narrow: Bool, compact: Bool) -> some View {
-        let targets = batchNodes
-        let hasXray = proxy.coreInstalled
-        let hasMihomo = proxy.mihomoInstalled
-        let testableCount = targets.count { $0.protocolName == "openvpn" ? hasMihomo : hasXray }
-        return HStack(spacing: 5) {
-            if category == .residential || category == .volunteer || groupID.flatMap({ id in
-                proxy.subscriptions.first(where: { $0.id == id })
-            }).flatMap({ HarborProxyCommunitySource.matching($0.url) }) == .vpnGate {
-                Button {
-                    Task { await proxy.rescanResidentialPool() }
-                } label: {
-                    Label(compact ? "筛选" : "重新筛选", systemImage: "arrow.clockwise.circle")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-                .disabled(proxy.busy || proxy.latencyTesting)
-                .help("获取 VPN Gate 志愿候选，识别家宽入口并真实测速。可使用当前代理，未连接时自动尝试独立通道。")
-            }
-            Menu {
-                Picker("批量操作范围", selection: $batchScope) {
-                    ForEach(BatchScope.allCases) { scope in Text(scope.rawValue).tag(scope) }
-                }
+    private var vpnGatePathAvailable: Bool {
+        proxy.vpnGateConnectionPreference == .direct || proxy.vpnGateCurrentNodeName != nil
+    }
+
+    private var vpnGateActions: some View {
+        let preference = proxy.vpnGateConnectionPreference
+        let currentName = proxy.vpnGateCurrentNodeName
+        return HStack(spacing: 6) {
+            Button {
+                if let groupID { refreshList(groupID, title: "正在获取 VPN Gate 名单") }
             } label: {
-                if compact {
-                    Image(systemName: "scope")
-                        .accessibilityLabel("批量操作范围：\(batchScope.rawValue)")
-                } else {
-                    Label("范围 \(targets.count)", systemImage: "scope")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+                Label("重新筛选", systemImage: "arrow.clockwise.circle")
             }
-            .fixedSize()
-            .help("\(batchScope.rawValue)：\(targets.count) 个配置，\(testableCount) 个可测；范围包含所有匹配的分页")
+            .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
+            .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || !vpnGatePathAvailable)
+            .help(vpnGatePathAvailable
+                  ? "更新官方志愿节点和家宽候选名单"
+                  : "先连接普通节点，或选择直连")
+            HarborProxyDropdown<HarborVPNGateConnectionPreference>(
+                title: preference == .direct ? "直连" : "当前节点", icon: "arrow.triangle.branch",
+                accessibilityTitle: "VPN Gate 路线，\(preference == .direct ? "直连" : "当前节点")",
+                choices: [
+                    .init(id: .direct, title: "直连", icon: "network", detail: "使用本机网络"),
+                    .init(id: .currentNode, title: "当前节点", icon: "arrow.triangle.branch",
+                          detail: currentName ?? "连接普通代理节点后可用")
+                ], selection: preference, onSelect: proxy.setVPNGateConnectionPreference
+            )
+            .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || proxy.exitGeoUpdating)
+            .help("VPN Gate 筛选、测速和连接使用的路线")
+        }
+        .fixedSize()
+    }
+
+    private func regionActions(compact: Bool) -> some View {
+        let targets = isVPNGateSource ? (catalog.filter == catalogFilter ? catalog.filteredNodes : []) : batchNodes
+        let latencyTargets = isVPNGateSource && catalog.filter?.source == source ? sourceGroupNodes : targets
+        let testableCount = isVPNGateSource
+            ? (proxy.mihomoInstalled ? latencyTargets.count : 0)
+            : latencyTargets.count { proxy.supportsCore(for: $0) }
+        let canTest = testableCount > 0 && subscriptionWork == nil && !proxy.busy &&
+            (!isVPNGateSource || (vpnGatePathAvailable && proxy.refreshingSubscriptionID == nil))
+        return HStack(spacing: 6) {
+            if !compact && isVPNGateSource { vpnGateActions }
+            if !isVPNGateSource {
+                HarborProxyDropdown(
+                    title: compact ? batchScope.rawValue : "\(batchScope.rawValue) \(targets.count)", icon: "scope",
+                    accessibilityTitle: "操作范围，\(batchScope.rawValue)",
+                    choices: [
+                        .init(id: BatchScope.current, title: "当前列表", icon: "line.3.horizontal.decrease",
+                              detail: "当前筛选结果，含所有分页"),
+                        .init(id: BatchScope.all, title: "全部", icon: "list.bullet",
+                              detail: "所选订阅或分组的全部节点")
+                    ], selection: batchScope
+                ) { batchScope = $0 }
+                .fixedSize()
+                .help("\(testableCount) 个可测配置")
+            }
 
             if proxy.latencyTesting {
                 Button { proxy.cancelLatencyTests() } label: {
-                    Label(proxy.latencyStopping ? "正在停止…" : "停止 \(proxy.latencyCompleted)/\(proxy.latencyTotal)",
+                    Label(proxy.latencyStopping ? "正在停止…" : (compact ? "停止测速" : "停止 \(proxy.latencyCompleted)/\(proxy.latencyTotal)"),
                           systemImage: "stop.circle")
                         .font(.system(size: 10.5, weight: .medium))
                         .lineLimit(1)
@@ -1377,7 +1396,11 @@ struct HarborProxyWorkspaceView: View {
                 .disabled(proxy.latencyStopping)
             } else {
                 Button {
-                    Task { await proxy.testRealLatency(targets.map(\.id)) }
+                    if isVPNGateSource, let groupID {
+                        testListedNodes(proxy.vpnGateCandidates(in: groupID).map(\.id))
+                    } else {
+                        testListedNodes(latencyTargets.map(\.id))
+                    }
                 } label: {
                     Label("测速", systemImage: "speedometer")
                         .font(.system(size: 10.5, weight: .medium))
@@ -1385,33 +1408,25 @@ struct HarborProxyWorkspaceView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.green, prominence: .secondary))
-                .disabled(testableCount == 0 || proxy.busy)
-                .help("对所选范围发起真实代理请求；缺少对应内核的配置会跳过，当前连接保持不变")
+                .disabled(!canTest)
+                .help(isVPNGateSource ? "测速该订阅的全部候选，包含所有分页和当前筛选未显示的节点"
+                      : "对所选范围发起真实代理请求；缺少对应内核的配置会跳过，当前连接保持不变")
             }
-
-            Button {
-                Task { await proxy.checkActiveWebsites() }
-            } label: {
-                Label(proxy.websiteChecking ? "检测中" : "网站检测",
-                      systemImage: "network")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-            .disabled(!proxy.running || proxy.busy
-                      || proxy.websiteChecking || proxy.checkingConnectivity)
-            .help("通过当前实际代理出口检查 YouTube 和 ChatGPT 的 HTTPS 返回结果")
 
             Button {
                 if proxy.exitGeoUpdating {
                     proxy.cancelExitGeoRefresh()
                 } else {
+                    reportingExitRefresh = true
                     proxy.refreshExitLocations(for: targets.map(\.id))
+                    if !proxy.exitGeoUpdating {
+                        reportingExitRefresh = false
+                        showExitRefreshNotice()
+                    }
                 }
             } label: {
                 Label(proxy.exitGeoCleaningUp ? "正在停止…" : (proxy.exitGeoUpdating
-                      ? "停止识别 \(proxy.exitGeoCompleted)/\(proxy.exitGeoTotal)"
+                      ? (compact ? "停止识别" : "停止识别 \(proxy.exitGeoCompleted)/\(proxy.exitGeoTotal)")
                       : (compact ? "出口地区" : "更新出口地区")),
                       systemImage: proxy.exitGeoUpdating ? "stop.circle" : "globe.americas")
                     .font(.system(size: 10.5, weight: .medium))
@@ -1419,25 +1434,26 @@ struct HarborProxyWorkspaceView: View {
                     .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-            .disabled(proxy.exitGeoCleaningUp || (!proxy.exitGeoUpdating && (testableCount == 0 || proxy.busy)))
+            .disabled(proxy.exitGeoCleaningUp || (!proxy.exitGeoUpdating && (!canTest || targets.isEmpty)))
             .help(proxy.exitGeoUpdating
                   ? "停止本次识别，未完成的配置保留上次结果"
                   : "分批独立检测真实出口 IP；耗时取决于节点数量，可随时停止。悬停地区可查看失败原因")
 
-            if narrow { Spacer(minLength: 6) }
+            Spacer(minLength: 3)
 
-            if unavailableCount > 0 {
+            if !isVPNGateSource && unavailableCount > 0 {
                 Button {
                     showUnavailable.toggle()
                     page = 1
                 } label: {
-                    Label("不可用 \(unavailableCount)",
+                    Label(compact ? "\(unavailableCount)" : "不可用 \(unavailableCount)",
                           systemImage: showUnavailable ? "eye.slash" : "eye")
                         .font(.system(size: 10.5, weight: .medium))
                         .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(HarborActionButtonStyle(
                     tint: HarborColors.orange, prominence: .secondary))
+                .accessibilityLabel("不可用节点 \(unavailableCount) 个")
                 .help(showUnavailable ? "隐藏连续测速失败的节点" : "显示连续测速失败的节点")
             }
 
@@ -1453,19 +1469,85 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private var emptyCatalogMessage: String {
-        if unavailableCount > 0 && !showUnavailable { return "连续测速失败的配置已隐藏" }
-        if let groupID, sourceGroupNodes.isEmpty {
-            let isVPNGate = proxy.subscriptions.first { $0.id == groupID }
-                .flatMap { HarborProxyCommunitySource.matching($0.url) } == .vpnGate
-            return isVPNGate ? "还没有获取到 VPN Gate 候选地址" : "此订阅还没有加载到节点"
+        if !isVPNGateSource && unavailableCount > 0 && !showUnavailable { return "连续测速失败的配置已隐藏" }
+        if groupID != nil, sourceGroupNodes.isEmpty {
+            if isVPNGateSource {
+                return vpnGatePathAvailable ? "暂无候选节点，点击「重新筛选」" : "先连接普通节点，或选择直连"
+            }
+            return "此订阅还没有加载到节点"
         }
-        if favoritesOnly && favorites.isEmpty { return "还没有收藏的节点" }
-        return proxy.nodes.isEmpty ? "暂无节点，可添加订阅" : "没有符合筛选条件的节点"
+        if source == .favorites && favorites.isEmpty { return "还没有收藏的节点" }
+        return sourceGroupNodes.isEmpty ? "暂无节点，可添加订阅或导入链接" : "没有符合筛选条件的节点"
     }
 
-    private var operationSummaries: [String] {
-        [proxy.detail.contains("HTTP 127.0.0.1:") ? "" : proxy.detail,
-         proxy.latencySummary, proxy.exitGeoSummary, proxy.websiteSummary].filter { !$0.isEmpty }
+    private var listLoadingTitle: String? {
+        guard let groupID else { return nil }
+        if let work = subscriptionWork, work.id == groupID { return work.title }
+        return proxy.refreshingSubscriptionID == groupID ? "正在加载订阅" : nil
+    }
+
+    private func refreshList(_ id: String, title: String) {
+        guard subscriptionWork == nil else { return }
+        sourceSelection = .subscription(id)
+        subscriptionWork = SubscriptionWork(id: id, title: title)
+        listNotice = nil
+        Task {
+            let outcome = await proxy.refreshCommunitySubscription(id)
+            subscriptionWork = nil
+            rebuildCatalog()
+            guard groupID == id else { return }
+            switch outcome {
+            case .updated:
+                listNotice = .init(title: "订阅已加载", icon: "checkmark.circle.fill", tint: HarborColors.green)
+            case .filtered(let count):
+                listNotice = .init(title: "已筛选 \(count) 个候选地址",
+                                   icon: "checkmark.circle.fill", tint: HarborColors.green)
+            case .failed:
+                listNotice = .init(title: isVPNGateSource ? "VPN Gate 筛选失败" : "订阅加载失败",
+                                   icon: "exclamationmark.circle", tint: HarborColors.red, detail: proxy.detail)
+            case .cancelled:
+                listNotice = .init(title: "本次操作已取消", icon: "info.circle", tint: HarborColors.orange)
+            }
+        }
+    }
+
+    private func testListedNodes(_ ids: [String]) {
+        guard !ids.isEmpty, !proxy.latencyTesting, subscriptionWork == nil else { return }
+        let selectedSource = source
+        let started = Date.now
+        let requested = Set(ids)
+        Task {
+            await proxy.testRealLatency(ids)
+            guard selectedSource == source else { return }
+            let scope = proxy.measurementScope
+            let passed = proxy.nodes.count { node in
+                guard requested.contains(node.id), let result = proxy.probeResults[node.id],
+                      (result.effectiveRealCheckedAt ?? .distantPast) >= started else { return false }
+                if isVPNGateSource || node.security.hasPrefix("vpngate-") {
+                    return HarborVPNGateProbePolicy.lastMeasuredLatency(result, on: scope.vpnGateDisplayRouteID) != nil
+                }
+                return result.isUsable() && scope.accepts(result, for: node)
+            }
+            let title = isVPNGateSource
+                ? "本轮测得 \(passed) 个配置的延迟"
+                : (passed == 0 ? "本轮没有节点通过测速" : "测速完成 · \(passed) 个通过")
+            listNotice = .init(title: title, icon: passed == 0 ? "info.circle" : "checkmark.circle.fill",
+                tint: passed == 0 ? HarborColors.orange : HarborColors.green, detail: proxy.latencySummary)
+        }
+    }
+
+    private func showExitRefreshNotice() {
+        guard !proxy.exitGeoSummary.isEmpty, subscriptionWork == nil else { return }
+        listNotice = .init(title: "出口地区检测已结束", icon: "globe.americas", tint: HarborColors.blue,
+                           detail: proxy.exitGeoSummary)
+    }
+
+    private func runSingleListTest(_ operation: @escaping () async -> Void) {
+        Task {
+            await operation()
+            guard subscriptionWork == nil, !proxy.latencySummary.isEmpty else { return }
+            listNotice = .init(title: proxy.latencySummary, icon: "speedometer", tint: HarborColors.blue)
+        }
     }
 
     private func modeButton(_ symbol: String, selected: Bool,
@@ -1512,8 +1594,7 @@ struct HarborProxyWorkspaceView: View {
 
     /// Only node content scrolls. Controls and pagination stay in view at any
     /// supported window height; there is no outer page scrolling.
-    private func nodeTable(compact: Bool, showRegion: Bool, narrow: Bool,
-                           compactActions: Bool) -> some View {
+    private func nodeTable(compact: Bool, showRegion: Bool, compactActions: Bool) -> some View {
         // Snapshot filtering and latency sorting once per render, not again
         // for each pagination label, row and empty-state check.
         let groups = catalog.shownGroups
@@ -1523,7 +1604,7 @@ struct HarborProxyWorkspaceView: View {
         let showsProfileMenu = groups.contains { $0.nodes.count > 1 }
         return VStack(spacing: 0) {
             if availableCategories.count > 2 { categoryBar }
-            regionBar(narrow: narrow, compactActions: compactActions)
+            regionBar(compactActions: compactActions)
             Rectangle().fill(HarborColors.cardBorder).frame(height: 1)
 
             if !gridMode {
@@ -1591,8 +1672,7 @@ struct HarborProxyWorkspaceView: View {
                 .background(Color.primary.opacity(0.016))
             }
 
-            GeometryReader { available in
-                ScrollView(.vertical) {
+            ScrollView(.vertical) {
                 if pageGroups.isEmpty {
                     VStack(spacing: 9) {
                         Image(systemName: "line.3.horizontal.decrease.circle")
@@ -1612,17 +1692,10 @@ struct HarborProxyWorkspaceView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 70)
                 } else if gridMode {
-                    let columnCount = max(2, min(6, Int((available.size.width + 9) / 270)))
-                    // Use the configured page capacity, not the filtered result count.
-                    // Region changes must not stretch one or two remaining cards.
-                    let rowCount = max(1, (pageSize + columnCount - 1) / columnCount)
-                    let cellHeight = max(88, min(128,
-                        (available.size.height - 18 - CGFloat(max(0, rowCount - 1)) * 8) / CGFloat(rowCount)))
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 9), count: columnCount), spacing: 8) {
-                        ForEach(pageGroups) { group in gridCard(group).frame(height: cellHeight) }
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 276), spacing: 9)], spacing: 8) {
+                        ForEach(pageGroups) { group in gridCard(group).frame(height: 96) }
                     }
                     .padding(9)
-                    .frame(maxWidth: .infinity, minHeight: available.size.height, alignment: .top)
                 } else {
                     LazyVStack(spacing: 2) {
                         ForEach(pageGroups) { group in
@@ -1633,25 +1706,40 @@ struct HarborProxyWorkspaceView: View {
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                 }
-                }
-                .scrollIndicators(.never)
             }
+            .scrollIndicators(.never)
             .frame(minHeight: 0, maxHeight: .infinity)
-
-            let summaries = operationSummaries
-            if !summaries.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(summaries.enumerated()), id: \.offset) { _, summary in
-                        Text(summary)
-                            .lineLimit(1)
-                            .help(summary)
+            .allowsHitTesting(listLoadingTitle == nil)
+            .accessibilityHidden(listLoadingTitle != nil)
+            .overlay {
+                if let title = listLoadingTitle {
+                    ZStack {
+                        HarborColors.cardBackground.opacity(0.92)
+                        VStack(spacing: 12) {
+                            ProgressView().controlSize(.regular).tint(HarborColors.blue)
+                                .accessibilityHidden(true)
+                            Text(title)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
                     }
                 }
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 4)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if listLoadingTitle == nil, let notice = listNotice {
+                    Label(notice.title, systemImage: notice.icon)
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(2)
+                        .foregroundStyle(notice.tint)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                        .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(notice.tint.opacity(0.20)))
+                        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                        .help(notice.detail.isEmpty ? notice.title : notice.detail)
+                        .padding(12)
+                }
             }
 
             pagination(totalCount: groups.count, currentPage: selectedPage, maxPage: lastPage)
@@ -1664,39 +1752,21 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private func displayedNode(in group: AddressGroup) -> HarborProxyNode {
-        if let selected = group.nodes.first(where: { $0.id == previewNodeID }) {
-            return selected
-        }
-        if let connecting = group.nodes.first(where: { $0.id == visibleSwitchingNodeID }) {
-            return connecting
-        }
-        return group.nodes.first(where: { $0.id == proxy.activeNodeID }) ?? group.nodes[0]
+        group.representative(previewID: previewNodeID, switchingID: visibleSwitchingNodeID,
+                             activeID: proxy.activeNodeID)
     }
 
     @ViewBuilder
     private func profileMenu(_ group: AddressGroup, selected node: HarborProxyNode) -> some View {
         if group.nodes.count > 1 {
-            Menu {
-                ForEach(group.nodes) { profile in
-                    Button {
-                        previewNodeID = profile.id
-                    } label: {
-                        let title = "\(profile.protocolName.uppercased()) · \(profile.displayName)"
-                        if profile.id == node.id {
-                            Label(title, systemImage: "checkmark")
-                        } else {
-                            Text(title)
-                        }
-                    }
-                }
-            } label: {
-                Text("\(group.nodes.count) 种")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(HarborColors.blue)
-            }
-            .menuStyle(.borderlessButton)
+            HarborProxyDropdown(
+                title: "\(group.nodes.count) 种", accessibilityTitle: "选择连接配置",
+                compact: true, menuWidth: 242,
+                choices: group.nodes.map { profile in
+                    .init(id: profile.id, title: "\(profile.protocolName.uppercased()) · \(profile.displayName)")
+                }, selection: node.id
+            ) { previewNodeID = $0 }
             .fixedSize()
-            .accessibilityLabel("选择连接配置，\(group.nodes.count) 种")
             .help("选择同一地址和端口的连接配置")
         }
     }
@@ -1706,7 +1776,7 @@ struct HarborProxyWorkspaceView: View {
         let node = displayedNode(in: group)
         let active = proxy.activeNodeID == node.id && proxy.running
         let connected = active && proxy.healthy
-        let probe = proxy.probeResults[node.id]
+        let probe = isVPNGateCandidate(node) ? displayedProbeResults[node.id] : proxy.probeResults[node.id]
         let delay = probe?.milliseconds
         let connecting = visibleSwitchingNodeID == node.id
         let previewed = previewNodeID == node.id
@@ -1832,7 +1902,7 @@ struct HarborProxyWorkspaceView: View {
                     .frame(width: profileMenuWidth)
             }
             Button {
-                Task { await proxy.testRealLatency([node.id]) }
+                testListedNodes([node.id])
             } label: {
                 Image(systemName: proxy.latencyTestingIDs.contains(node.id)
                       ? "hourglass" : "speedometer")
@@ -1887,7 +1957,7 @@ struct HarborProxyWorkspaceView: View {
         let active = proxy.activeNodeID == node.id && proxy.running
         let connected = active && proxy.healthy
         let connecting = visibleSwitchingNodeID == node.id
-        let probe = proxy.probeResults[node.id]
+        let probe = isVPNGateCandidate(node) ? displayedProbeResults[node.id] : proxy.probeResults[node.id]
         let delay = probe?.milliseconds
         let previewed = previewNodeID == node.id
         let cardBackground: Color = connected ? HarborColors.green.opacity(0.105)
@@ -1982,7 +2052,7 @@ struct HarborProxyWorkspaceView: View {
                     .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.orange))
                 }
                 Button {
-                    Task { await proxy.testRealLatency([node.id]) }
+                    testListedNodes([node.id])
                 } label: {
                     Image(systemName: proxy.latencyTestingIDs.contains(node.id)
                           ? "hourglass" : "speedometer")
@@ -2017,12 +2087,14 @@ struct HarborProxyWorkspaceView: View {
 
     @ViewBuilder
     private func nodeNameActions(_ node: HarborProxyNode) -> some View {
-        Button {
-            proxy.toggleFallbackAuthorization(node)
-        } label: {
-            Label(proxy.isAuthorizedFallback(node) ? "取消备用节点授权" : "允许作为自动恢复备用节点",
-                  systemImage: proxy.isAuthorizedFallback(node) ? "shield.slash" : "checkmark.shield")
+        Button("TCP 连通测试") { runSingleListTest { await proxy.testTCP(node.id) } }
+            .disabled(proxy.latencyTesting || proxy.busy)
+        if !HarborIndependentWARP.isBuiltIn(node) || proxy.hasImportedWARPProfile {
+            Button("下载测速") { runSingleListTest { await proxy.testDownload(node.id) } }
+                .disabled(proxy.latencyTesting || proxy.busy || !proxy.supportsCore(for: node) ||
+                          (node.protocolName == "openvpn" && !vpnGatePathAvailable))
         }
+        Divider()
         Button {
             renameText = node.displayName
             renameTarget = RenameTarget(id: node.id)
@@ -2068,17 +2140,12 @@ struct HarborProxyWorkspaceView: View {
             }
             pageButton("chevron.right", to: currentPage + 1).disabled(currentPage == maxPage)
             Spacer(minLength: 0)
-            Menu {
-                ForEach([10, 20, 30], id: \.self) { size in
-                    Button("每页 \(size) 条") { pageSize = size }
-                }
-            } label: {
-                Text("每页 \(pageSize) 条")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-            }
-            .menuStyle(.borderlessButton)
-            .frame(width: 86)
+            HarborProxyDropdown(
+                title: "每页 \(pageSize) 条", compact: true, menuWidth: 146,
+                choices: [10, 20, 30].map { .init(id: $0, title: "每页 \($0) 条") },
+                selection: pageSize
+            ) { pageSize = $0 }
+            .fixedSize()
         }
         .frame(height: 52)
         .padding(.horizontal, 15)
@@ -2118,11 +2185,7 @@ struct HarborProxyWorkspaceView: View {
             id = added.id
         }
         editor = nil
-        groupID = id
-        favoritesOnly = false
-        resetFilters()
-        category = .volunteer
-        Task { await proxy.refreshCommunitySubscription(id) }
+        refreshList(id, title: "正在加载订阅")
     }
 
     private func requestSubscriptionDeletion(_ id: String) {
@@ -2134,6 +2197,23 @@ struct HarborProxyWorkspaceView: View {
     private func toggleFavorite(_ id: String) {
         if !favorites.insert(id).inserted { favorites.remove(id) }
         UserDefaults.standard.set(Array(favorites), forKey: favoritesKey)
+        proxy.favoriteNodesDidChange()
+    }
+
+    private var automaticDropdown: some View {
+        var scopes: [HarborProxyAutomaticScope] = [.all, .favorites]
+        if let groupID, !isVPNGateSource {
+            scopes.append(.subscription(groupID))
+        } else if case .subscription = proxy.automaticScope {
+            scopes.append(proxy.automaticScope)
+        }
+        return HarborProxyDropdown(title: "自动选点", icon: "bolt", choices: scopes.map { scope in
+            .init(id: scope, title: proxy.automaticScopeTitle(for: scope), enabled: proxy.automaticScopeHasCandidates(scope))
+        }, selection: proxy.automaticSelected ? proxy.automaticScope : nil) { scope in
+            Task<Void, Never> { await proxy.activateAutomatic(scope: scope) }
+        }
+        .disabled(proxy.busy)
+        .fixedSize()
     }
 
     private func protocolColor(_ name: String) -> Color {
@@ -2154,21 +2234,33 @@ struct HarborProxyWorkspaceView: View {
         return HarborColors.red
     }
 
+    private func isVPNGateCandidate(_ node: HarborProxyNode) -> Bool {
+        let kind = categoryOf(node)
+        return kind == .volunteer || kind == .homeBroadband
+    }
+
+    private func vpnGateTestFailed(_ probe: HarborProxyProbeResult?) -> Bool {
+        guard let route = catalog.vpnGateRouteID, let probe else { return false }
+        return probe.realTested && probe.probeRouteID == route && probe.milliseconds == nil
+    }
+
     private func realLatencyText(delay: Int?, probe: HarborProxyProbeResult?,
                                  connecting: Bool, node: HarborProxyNode) -> String {
         if connecting { return "切换中" }
         if proxy.latencyTestingIDs.contains(node.id) {
             return "测速中"
         }
+        if isVPNGateCandidate(node) {
+            if let delay = HarborVPNGateProbePolicy.lastMeasuredLatency(probe, on: catalog.vpnGateRouteID) {
+                return "\(delay) ms"
+            }
+            return vpnGateTestFailed(probe) ? "测速未通过" : "未测速"
+        }
         if let delay {
             return "\(delay) ms" + (probe.map { !proxy.isUsable($0, for: node) } == true ? " · 旧" : "")
         }
+        if !proxy.supportsCore(for: node) { return "配置不支持" }
         guard probe?.realTested == true else { return "未测速" }
-        if node.protocolName == "openvpn", let reason = probe?.realFailureReason {
-            if reason.contains("握手") { return "握手超时" }
-            if reason.contains("HTTPS") { return "出口验证失败" }
-            if reason.contains("Mihomo") { return "内核启动失败" }
-        }
         return probe.map { proxy.isUnavailable($0, for: node) } == true ? "不可用" : "待复测"
     }
 
@@ -2177,6 +2269,12 @@ struct HarborProxyWorkspaceView: View {
         if connecting { return HarborColors.orange }
         if proxy.latencyTestingIDs.contains(node.id) {
             return HarborColors.orange
+        }
+        if isVPNGateCandidate(node) {
+            if let delay = HarborVPNGateProbePolicy.lastMeasuredLatency(probe, on: catalog.vpnGateRouteID) {
+                return latencyColor(delay)
+            }
+            return vpnGateTestFailed(probe) ? HarborColors.orange : .secondary
         }
         if let delay {
             return probe.map { proxy.isUsable($0, for: node) } == true ? latencyColor(delay) : .secondary
@@ -2251,7 +2349,42 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private func latencyHint(_ probe: HarborProxyProbeResult?, for node: HarborProxyNode) -> String {
-        guard let probe, probe.realTested else { return "还没有真实代理测速结果" }
+        var details: [String] = []
+        if node.protocolName == "openvpn" { details.append("OpenVPN \(node.network.uppercased())") }
+        if let metrics = node.vpnGateMetrics {
+            if let ping = metrics.ping, ping > 0 { details.append("官方 Ping：\(ping) ms（非本机实测）") }
+            if let speed = metrics.speed, speed > 0 {
+                details.append("官方带宽：\(String(format: "%.1f", Double(speed) / 1_000_000)) Mbps")
+            }
+            if let sessions = metrics.sessions { details.append("官方会话：\(sessions)") }
+        }
+        if !proxy.supportsCore(for: node) { details.append("当前配置不受 Mihomo 支持") }
+        if let download = proxy.downloadResults[node.id], proxy.measurementScope.accepts(download, for: node) {
+            let partial = download.sampleBytes.flatMap {
+                $0 < HarborProxyDownload.maximumBytes ? " · 部分样本 \($0 / 1024) KiB" : nil
+            }
+            details.append("下载速度 · \(download.mebibytesPerSecond.formatted(.number.precision(.fractionLength(2)))) MiB/s" + (partial ?? ""))
+        }
+        guard let probe, probe.realTested else {
+            details.append("还没有真实代理测速结果")
+            return details.joined(separator: "\n")
+        }
+        if let cold = probe.coldStartMilliseconds { details.append("冷启动：\(cold) ms") }
+        if let measured = probe.vpnGateMeasurement {
+            if let rate = measured.successRate {
+                let successes = measured.successfulRequestCount
+                let percent = Int((rate * 100).rounded())
+                details.append("后续请求：\(successes)/\(measured.warmRequestCount)（\(percent)%）")
+            }
+            if let throughput = measured.downloadCheck?.bytesPerSecond {
+                details.append("历史下载速度 · \(throughput / 1024) KiB/s")
+            }
+            if !measured.reusedTunnel, measured.firstResponseMilliseconds != nil {
+                details.append("未确认后续请求复用同一隧道")
+            }
+            if measured.usedAlternateTarget { details.append("已通过备用 HTTPS 目标") }
+        }
+        if let delay = probe.milliseconds { details.append("真实请求延迟：\(delay) ms") }
         let route: String
         switch probe.probeRouteID {
         case "direct": route = " · 直接连接到志愿节点"
@@ -2261,8 +2394,9 @@ struct HarborProxyWorkspaceView: View {
         }
         let date = (probe.realCheckedAt ?? probe.checkedAt).formatted(date: .abbreviated, time: .shortened)
         let result = probe.realFailureReason ?? "已测请求延迟"
-        let freshness = probe.succeeded && !proxy.isUsable(probe, for: node) ? " · 待复测" : ""
-        return result + route + " · " + date + freshness
+        let freshness = !isVPNGateCandidate(node) && probe.succeeded && !proxy.isUsable(probe, for: node) ? " · 待复测" : ""
+        details.append(result + route + " · " + date + freshness)
+        return details.joined(separator: "\n")
     }
 
     // A centered, padded form with the same visual language as hosted-key setup.
@@ -2270,10 +2404,7 @@ struct HarborProxyWorkspaceView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 Text(mode == .importChoice ? "新增代理配置"
-                     : (mode == .subscription ? "添加订阅"
-                        : (mode == .editSubscription ? "编辑订阅"
-                           : (mode == .routing ? "强制代理站点"
-                              : (mode == .ports ? "代理监听端口" : "导入节点链接")))))
+                     : (mode == .subscription ? "添加订阅" : (mode == .editSubscription ? "编辑订阅" : "导入节点链接")))
                     .font(.system(size: 19, weight: .bold, design: .rounded))
                 Spacer(minLength: 0)
                 Button { editor = nil } label: {
@@ -2287,10 +2418,10 @@ struct HarborProxyWorkspaceView: View {
                     tint: Color.primary, cornerRadius: 9))
                 .help("关闭弹窗")
                 .accessibilityLabel("关闭弹窗")
-                .disabled(editorSaving || portUpdating)
+                .disabled(editorSaving)
             }
             .frame(height: 34)
-            .padding(.bottom, mode == .ports ? 9 : 22)
+            .padding(.bottom, 22)
 
             if mode == .importChoice {
                 Text("选择添加方式")
@@ -2300,7 +2431,7 @@ struct HarborProxyWorkspaceView: View {
                 VStack(spacing: 12) {
                     ForEach(missingCommunitySources, id: \.self) { source in
                         importOption("VPN Gate 志愿节点",
-                                     subtitle: "一键导入公开候选；会自动检测真实可用性",
+                                     subtitle: "导入公开志愿节点名单",
                                      symbol: "network",
                                      tint: HarborColors.blue) {
                             addCommunitySource(source)
@@ -2357,69 +2488,6 @@ struct HarborProxyWorkspaceView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            } else if mode == .ports {
-                VStack(alignment: .leading, spacing: 10) {
-                    TextField("HTTP 端口（例如 18080）", text: $listenPortText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 13, design: .monospaced))
-                        .frame(height: 38)
-                        .accessibilityLabel("HTTP 代理监听端口")
-                    Toggle("打开 Harbor 时恢复上次连接", isOn: Binding(
-                        get: { proxy.resumeConnectionOnLaunch },
-                        set: { proxy.setResumeConnectionOnLaunch($0) }
-                    ))
-                    .font(.system(size: 11))
-                    Toggle("允许自动切换已授权备用节点", isOn: Binding(
-                        get: { proxy.fallbackPolicy.enabled },
-                        set: { proxy.setAutomaticFallback($0) }
-                    ))
-                    .font(.system(size: 11))
-                    Text("默认关闭。右键节点单独授权；仅在同节点恢复失败后，验证相同协议、出口国家及网络类型。证据不足时不切换。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button("从安装包修复代理内核") {
-                        editor = nil
-                        Task { await proxy.installBundledXray() }
-                    }
-                    .font(.system(size: 11))
-                    .disabled(proxy.running || proxy.requiresRecovery || proxy.busy || proxy.latencyTesting
-                              || proxy.exitGeoUpdating || proxy.exitGeoCleaningUp)
-                    .help("先停止当前连接和检测，再校验并修复内置 Xray、Mihomo 和地区资源")
-                    if let listenPortError {
-                        Text(listenPortError)
-                            .font(.system(size: 11))
-                            .foregroundStyle(HarborColors.red)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            } else if mode == .routing {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("始终通过代理访问的域名")
-                        .font(.system(size: 12, weight: .semibold))
-                    TextEditor(text: $forcedDomainText)
-                        .font(.system(size: 12, design: .monospaced))
-                        .frame(height: 148)
-                        .padding(6)
-                        .background(Color(nsColor: .controlBackgroundColor),
-                                    in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10)
-                            .stroke(Color.primary.opacity(0.12)))
-                    Text("每行一个域名，如 gitee.com；自动包含所有子域名。优先于国内直连规则，在规则和全局模式下均生效。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if proxy.running {
-                        Text("保存后将自动重新连接当前节点以应用规则，连接可能短暂中断。")
-                            .font(.system(size: 11))
-                            .foregroundStyle(HarborColors.orange)
-                    }
-                    if let forcedDomainError {
-                        Text(forcedDomainError)
-                            .font(.system(size: 11))
-                            .foregroundStyle(HarborColors.red)
-                    }
-                }
             } else {
                 VStack(alignment: .leading, spacing: 7) {
                     Text("节点分享链接").font(.callout.weight(.semibold))
@@ -2443,61 +2511,19 @@ struct HarborProxyWorkspaceView: View {
                 }
             }
 
-            Spacer(minLength: mode == .ports ? 8 : 18)
+            Spacer(minLength: 18)
             Rectangle()
                 .fill(HarborColors.cardBorder)
                 .frame(height: 1)
-                .padding(.bottom, mode == .ports ? 8 : 15)
+                .padding(.bottom, 15)
             HStack(spacing: 10) {
                 Spacer()
                 Button("取消") { editor = nil }
                     .keyboardShortcut(.cancelAction)
-                    .disabled(editorSaving || portUpdating)
+                    .disabled(editorSaving)
                     .buttonStyle(HarborActionButtonStyle(
                         tint: .secondary, prominence: .secondary))
-                if mode == .ports {
-                    Button {
-                        guard let chosenPort = Int(listenPortText.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                            listenPortError = "请输入数字端口，范围 1024～65534"
-                            return
-                        }
-                        portUpdating = true
-                        Task {
-                            defer { portUpdating = false }
-                            do {
-                                try await proxy.updateHTTPPort(chosenPort)
-                                editor = nil
-                            } catch {
-                                listenPortError = error.localizedDescription
-                            }
-                        }
-                    } label: {
-                        Text(portUpdating ? "正在切换…" : "保存端口")
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(HarborActionButtonStyle(tint: .blue, prominence: .prominent))
-                    .disabled(portUpdating || proxy.busy || proxy.latencyTesting)
-                } else if mode == .routing {
-                    Button {
-                        let domains = forcedDomainText
-                            .components(separatedBy: .newlines)
-                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                            .filter { !$0.isEmpty }
-                        do {
-                            let changed = domains != proxy.forcedProxyDomains
-                            try proxy.updateForcedProxyDomains(domains)
-                            editor = nil
-                            if changed { Task { await proxy.reapplyRouting() } }
-                        } catch {
-                            forcedDomainError = error.localizedDescription
-                        }
-                    } label: {
-                        Text("保存规则")
-                    }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(HarborActionButtonStyle(tint: .blue, prominence: .prominent))
-                    .disabled(proxy.busy)
-                } else if mode != .importChoice {
+                if mode != .importChoice {
                     Button {
                         if mode == .subscription {
                             guard proxy.addSubscription(name: subscriptionName, url: subscriptionURL) else {
@@ -2508,10 +2534,7 @@ struct HarborProxyWorkspaceView: View {
                             subscriptionURL = ""
                             subscriptionError = nil
                             if let newID = proxy.subscriptions.last?.id {
-                                groupID = newID
-                                favoritesOnly = false
-                                resetFilters()
-                                Task { await proxy.refreshSubscription(newID) }
+                                refreshList(newID, title: "正在加载订阅")
                             }
                         } else if mode == .editSubscription {
                             guard let id = editingSubscriptionID else { return }
@@ -2541,6 +2564,7 @@ struct HarborProxyWorkspaceView: View {
                                 editorSaving = false
                                 if saved {
                                     nodeLinks = ""
+                                    sourceSelection = .local
                                     editor = nil
                                 } else {
                                     subscriptionError = proxy.detail
@@ -2571,15 +2595,13 @@ struct HarborProxyWorkspaceView: View {
             }
             .frame(height: 35)
         }
-        .padding(.horizontal, mode == .ports ? 19 : 27)
-        .padding(.top, mode == .ports ? 15 : 30)
-        .padding(.bottom, mode == .ports ? 15 : 26)
-        .frame(width: mode == .ports ? 355 : 500)
-        .frame(minHeight: mode == .ports ? 0
-               : (mode == .importChoice ? 356
-                  : (mode == .routing ? 440 : (mode == .links ? 375 : 370))))
+        .padding(.horizontal, 27)
+        .padding(.top, 30)
+        .padding(.bottom, 26)
+        .frame(width: 500)
+        .frame(minHeight: mode == .importChoice ? 356 : (mode == .links ? 375 : 370))
         .onExitCommand {
-            if !editorSaving && !portUpdating { editor = nil }
+            if !editorSaving { editor = nil }
         }
     }
 

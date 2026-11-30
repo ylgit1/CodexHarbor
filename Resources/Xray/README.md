@@ -1,4 +1,4 @@
-# Bundled Xray runtime
+# Historical Xray provenance
 
 - Upstream: https://github.com/XTLS/Xray-core
 - Release: v26.3.27
@@ -6,5 +6,5 @@
 - Upstream archive SHA-256: `2e93a67e8aa1936ecefb307e120830fcbd4c643ab9b1c46a2d0838d5f8409eaf`
 - License: Mozilla Public License 2.0 (see the upstream release repository)
 
-`Scripts/build-app.sh` verifies the individual bundled files against
-`arm64/SHA256SUMS` before copying them into the signed application bundle.
+This provenance record covers the previously bundled executable. The geographic
+data and its audit are in `Resources/GeoData`. Current packages contain Mihomo.

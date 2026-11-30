@@ -64,7 +64,8 @@ actor HarborProbeRetirementQueue {
         } else {
             HarborProbeFiles.remove(resource.config)
             guard !FileManager.default.fileExists(atPath: resource.config.path),
-                  !FileManager.default.fileExists(atPath: resource.config.appendingPathExtension("pid").path) else {
+                  !FileManager.default.fileExists(atPath: resource.config.appendingPathExtension("pid").path),
+                  !FileManager.default.fileExists(atPath: resource.config.deletingPathExtension().appendingPathExtension("data").path) else {
                 return false
             }
         }

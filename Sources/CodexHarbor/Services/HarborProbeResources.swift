@@ -15,7 +15,9 @@ enum HarborProbeScope {
 
 actor HarborProbeBudget {
     static let engines = HarborProbeBudget(limit: HarborProxyLatencyPolicy.temporaryEngineLimit, reserved: 1)
-    static let requests = HarborProbeBudget(limit: HarborProxyLatencyPolicy.probeRequestLimit, reserved: 2)
+    static let requests = HarborProbeBudget(limit: HarborProxyLatencyPolicy.probeRequestLimit,
+        reserved: HarborProxySharedProbeBudget.reservedForHealth,
+        shared: HarborProxySharedProbeBudget(root: HarborProxyAgentConstants.root))
 
     private struct Waiter {
         let id: UUID
@@ -27,13 +29,17 @@ actor HarborProbeBudget {
 
     private let limit: Int
     private let reserved: Int
+    private let shared: HarborProxySharedProbeBudget?
+    private var sharedLeases: [UUID: HarborProxySharedProbeBudget.Lease] = [:]
+    private var sharedRetry: Task<Void, Never>?
     private let queueLimit = 128
     private var held: Set<UUID> = []
     private var waiting: [Waiter] = []
 
-    init(limit: Int, reserved: Int = 0) {
+    init(limit: Int, reserved: Int = 0, shared: HarborProxySharedProbeBudget? = nil) {
         self.limit = max(1, limit)
         self.reserved = max(0, min(reserved, limit - 1))
+        self.shared = shared
     }
 
     func acquire(_ cancellation: HarborLatencyCancellation? = nil,
@@ -78,7 +84,10 @@ actor HarborProbeBudget {
             Task { await self.withdraw(id) }
         }
         if let granted, Task.isCancelled || cancellation?.isCancelled == true {
-            for lease in granted { held.remove(lease) }
+            for lease in granted {
+                held.remove(lease)
+                sharedLeases.removeValue(forKey: lease)
+            }
             dispatch()
             return nil
         }
@@ -87,6 +96,7 @@ actor HarborProbeBudget {
 
     func release(_ id: UUID) {
         guard held.remove(id) != nil else { return }
+        sharedLeases.removeValue(forKey: id)
         dispatch()
     }
 
@@ -109,8 +119,30 @@ actor HarborProbeBudget {
             }
             let capacity = next.priority >= .health ? limit : limit - reserved
             guard held.count + next.count <= capacity else { return }
-            waiting.remove(at: index)
             let permits = (0..<next.count).map { _ in UUID() }
+            if let shared {
+                var acquired: [UUID: HarborProxySharedProbeBudget.Lease] = [:]
+                do {
+                    for id in permits {
+                        guard let lease = try shared.tryAcquire(includingReserved: next.priority >= .health) else {
+                            if sharedRetry == nil {
+                                sharedRetry = Task {
+                                    try? await Task.sleep(for: .milliseconds(120))
+                                    sharedRetry = nil
+                                    dispatch()
+                                }
+                            }
+                            return
+                        }
+                        acquired[id] = lease
+                    }
+                } catch {
+                    waiting.remove(at: index).continuation.resume(returning: nil)
+                    continue
+                }
+                sharedLeases.merge(acquired) { existing, _ in existing }
+            }
+            waiting.remove(at: index)
             held.formUnion(permits)
             next.continuation.resume(returning: permits)
         }
@@ -119,31 +151,11 @@ actor HarborProbeBudget {
 
 enum HarborProbeFiles {
     static func write(_ data: Data, to file: URL) throws {
-        // Exclusive creation prevents overwriting an existing file or
-        // following a symlink at the destination. Permissions are private
-        // from the first write, not applied after the credentials reach disk.
-        let descriptor = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else {
-            throw HarborProxyError.invalid("无法创建私有代理配置")
-        }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        do {
-            try handle.write(contentsOf: data)
-            try handle.close()
-        } catch {
-            try? handle.close()
-            try? FileManager.default.removeItem(at: file)
-            throw error
-        }
+        try HarborProxyPrivateFile.write(data, to: file)
     }
 
     static func replace(_ data: Data, at destination: URL) throws {
-        let staged = destination.deletingLastPathComponent().appendingPathComponent(".proxy-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: staged) }
-        try write(data, to: staged)
-        guard Darwin.rename(staged.path, destination.path) == 0 else {
-            throw HarborProxyError.invalid("无法保存代理进程状态")
-        }
+        try HarborProxyPrivateFile.replace(data, at: destination)
     }
 
     static func record(_ process: Process, config: URL) {
@@ -156,7 +168,7 @@ enum HarborProbeFiles {
     static func remove(_ config: URL) {
         try? FileManager.default.removeItem(at: config)
         try? FileManager.default.removeItem(at: recordURL(for: config))
-        if config.lastPathComponent.hasPrefix("probe-runtime-") {
+        if config.lastPathComponent.hasPrefix("probe-runtime-") || config.lastPathComponent.hasPrefix("probe-special-") {
             try? FileManager.default.removeItem(at: config.deletingPathExtension().appendingPathExtension("data"))
         }
     }
@@ -237,13 +249,22 @@ enum HarborProbeFiles {
 /// A temporary child keeps writing to a drained pipe, with only its latest
 /// bytes in memory. A broken node cannot fill the disk with engine messages.
 final class HarborProbeDiagnostics: @unchecked Sendable {
+    struct Tunnel {
+        var handshakes = 0
+        var interrupted = false
+        var issue: HarborProxyProbeIssue?
+    }
+
     let pipe = Pipe()
     private let source: DispatchSourceRead
     private let lock = NSLock()
     private var tail = Data()
     private let capacity = 16_384
+    private var bufferedLine = Data()
+    private var tunnels: [String: Tunnel]
 
-    init?() {
+    init?(relayNames: [String] = []) {
+        tunnels = Dictionary(uniqueKeysWithValues: relayNames.map { ($0, Tunnel()) })
         let reader = pipe.fileHandleForReading
         let descriptor = reader.fileDescriptor
         let flags = fcntl(descriptor, F_GETFL)
@@ -261,6 +282,41 @@ final class HarborProbeDiagnostics: @unchecked Sendable {
         lock.withLock { tail.range(of: Data("AUTH_FAILED".utf8)) != nil }
     }
 
+    func tunnel(named name: String) -> Tunnel {
+        lock.withLock { tunnels[name] ?? Tunnel() }
+    }
+
+    private func observeRelayMessages(_ bytes: ArraySlice<UInt8>) {
+        guard !tunnels.isEmpty else { return }
+        bufferedLine.append(contentsOf: bytes)
+        let names = Array(tunnels.keys)
+        var start = bufferedLine.startIndex
+        while let end = bufferedLine[start...].firstIndex(of: 10) {
+            let line = String(decoding: bufferedLine[start..<end], as: UTF8.self)
+            start = bufferedLine.index(after: end)
+            guard let name = names.first(where: { line.contains($0) }),
+                  var tunnel = tunnels[name] else { continue }
+            let message = line.lowercased()
+            if message.contains("handshake complete:") {
+                tunnel.handshakes += 1
+            } else if message.contains("openvpn link closed") || message.contains("error reading packet from openvpn link") {
+                tunnel.interrupted = true
+            }
+            if message.contains("auth_failed") {
+                tunnel.issue = .authentication
+            } else if message.contains("connect openvpn server:") {
+                tunnel.issue = message.contains("refused") ? .portUnreachable : .upstreamFailed
+            } else if message.contains("make openvpn handshake:") {
+                tunnel.issue = message.contains("deadline exceeded") ? .tunnelTimeout : .handshake
+            } else if message.contains("can't resolve ip") || message.contains("no such host") {
+                tunnel.issue = .dns
+            }
+            tunnels[name] = tunnel
+        }
+        if start != bufferedLine.startIndex { bufferedLine.removeSubrange(..<start) }
+        if bufferedLine.count > capacity { bufferedLine.removeAll(keepingCapacity: true) }
+    }
+
     private func drain(_ descriptor: Int32) {
         var buffer = [UInt8](repeating: 0, count: 4_096)
         for _ in 0..<8 {
@@ -272,6 +328,7 @@ final class HarborProbeDiagnostics: @unchecked Sendable {
                 return
             }
             lock.withLock {
+                observeRelayMessages(buffer.prefix(count))
                 tail.append(contentsOf: buffer.prefix(count))
                 let excess = tail.count - capacity
                 if excess > 0 { tail.removeFirst(excess) }

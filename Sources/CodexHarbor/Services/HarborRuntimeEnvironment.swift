@@ -9,7 +9,6 @@ final class HarborRuntimeEnvironment: ObservableObject {
     @Published private(set) var chatGPTDesktop = false
     @Published private(set) var tunnelClient = false
     @Published private(set) var cloudflared = false
-    @Published private(set) var xray = false
     @Published private(set) var git = false
 
     private init() {}
@@ -32,6 +31,5 @@ final class HarborRuntimeEnvironment: ObservableObject {
             tunnelClient = false
             cloudflared = false
         }
-        xray = HarborProxyManager.shared.coreInstalled
     }
 }

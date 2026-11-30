@@ -38,12 +38,23 @@ copied_app="$install_stage/Codex Harbor.app"
 [[ -x "$mounted_app/Contents/Helpers/HarborChatGPTAgent" ]]
 [[ -x "$mounted_app/Contents/Helpers/HarborUsageCardAgent" ]]
 [[ -x "$mounted_app/Contents/Helpers/HarborProxyAgent" ]]
+agent_plist="$mounted_app/Contents/Library/LaunchAgents/com.codexharbor.proxy-agent.plist"
+/usr/bin/plutil -lint "$agent_plist"
+[[ "$(/usr/bin/plutil -extract Label raw -o - "$agent_plist")" == com.codexharbor.proxy-agent ]]
+[[ "$(/usr/bin/plutil -extract BundleProgram raw -o - "$agent_plist")" == Contents/Helpers/HarborProxyAgent ]]
 [[ ! -e "$mounted_app/Contents/Resources/CodexHarbor_HarborUsageCardAgent.bundle/usage-card.js" ]]
 [[ ! -e "$mounted_app/Contents/Resources/CodexHarbor_CodexHarbor.bundle/CodexUsageCard-macOS-0.9.5.bundledata" ]]
-[[ -x "$mounted_app/Contents/Resources/Xray/$(uname -m)/xray" ]]
 [[ -x "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/mihomo" ]]
-[[ -f "$mounted_app/Contents/Resources/Xray/$(uname -m)/geoip.dat" ]]
-[[ -f "$mounted_app/Contents/Resources/Xray/$(uname -m)/geosite.dat" ]]
+[[ -f "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/geoip.dat" ]]
+[[ -f "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/geosite.dat" ]]
+[[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoData-README.md" ]]
+[[ -s "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/GeoData-SHA256SUMS" ]]
+(cd "$mounted_app/Contents/Resources/Mihomo/$(uname -m)" && /usr/bin/shasum -a 256 -c GeoData-SHA256SUMS)
+[[ -s "$mounted_app/Contents/Resources/Mihomo/LICENSE" ]]
+[[ -s "$mounted_app/Contents/Resources/Mihomo/README.md" ]]
+[[ ! -e "$mounted_app/Contents/Resources/Xray" ]]
+[[ -s "$mounted_app/Contents/Resources/Yams/LICENSE" ]]
+[[ -s "$mounted_app/Contents/Resources/Yams/LICENSE-libyaml" ]]
 /usr/bin/codesign --verify --deep --strict "$mounted_app"
 /usr/bin/plutil -lint "$mounted_app/Contents/Info.plist"
 if [[ "${2:-}" == "--developer-id" || "${2:-}" == "--notarized" ]]; then
@@ -51,7 +62,6 @@ if [[ "${2:-}" == "--developer-id" || "${2:-}" == "--notarized" ]]; then
     "$mounted_app/Contents/Helpers/HarborChatGPTAgent" \
     "$mounted_app/Contents/Helpers/HarborUsageCardAgent" \
     "$mounted_app/Contents/Helpers/HarborProxyAgent" \
-    "$mounted_app/Contents/Resources/Xray/$(uname -m)/xray" \
     "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/mihomo"; do
     signature="$(/usr/bin/codesign -dv --verbose=4 "$signed_code" 2>&1)"
     [[ "$signature" == *"Authority=Developer ID Application:"* \
@@ -80,7 +90,6 @@ fi
 /usr/bin/codesign --verify --deep --strict "$copied_app"
 "$copied_app/Contents/Helpers/HarborChatGPTAgent" --print-tool-catalog
 "$copied_app/Contents/Helpers/HarborProxyAgent" --verify-package
-"$copied_app/Contents/Resources/Xray/$(uname -m)/xray" version
 "$copied_app/Contents/Resources/Mihomo/$(uname -m)/mihomo" -v
 
 [[ "$("$copied_app/Contents/MacOS/CodexHarbor" print-build-info)" == "v$version|$commit" ]]

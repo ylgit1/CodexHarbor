@@ -4,21 +4,6 @@ import Foundation
 import CodexHarborCore
 @testable import HarborProxyRuntime
 
-private final class Gate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var completed = false
-    private let continuation: CheckedContinuation<Data?, Never>
-    init(_ continuation: CheckedContinuation<Data?, Never>) { self.continuation = continuation }
-    func finish(_ value: Data?) {
-        let deliver = lock.withLock {
-            guard !completed else { return false }
-            completed = true
-            return true
-        }
-        if deliver { continuation.resume(returning: value) }
-    }
-}
-
 @main
 struct FixtureMain {
     @MainActor
@@ -54,6 +39,14 @@ struct FixtureMain {
         case "inspect": command = .inspect
         case "open": command = .openGateway(port: port)
         case "stop": command = .stopGateway(port: port)
+        case "resident-start":
+            let nodes = [fixtureNode("a"), fixtureNode("b")]
+            command = .startMihomoResident(nodes: nodes, selectedID: "a", httpPort: port,
+                controllerPort: port + 2, ruleMode: false, forcedDomains: [], localHostAddresses: [:])
+        case "resident-select-b": command = .selectMihomoResident(id: "b", closeOld: true)
+        case "resident-select-c": command = .selectMihomoResident(id: "c", closeOld: false)
+        case "resident-update": command = .updateMihomoResident(nodes: [fixtureNode("a"), fixtureNode("c")])
+        case "resident-stop": command = .stopMihomoResident
         default: exit(64)
         }
         let connection = NSXPCConnection(machServiceName: label, options: [])
@@ -62,19 +55,7 @@ struct FixtureMain {
         connection.remoteObjectInterface = NSXPCInterface(with: HarborProxyAgentRPC.self)
         connection.resume()
         let request = try! JSONEncoder().encode(HarborProxyAgentRequest(command))
-        let data: Data? = await withCheckedContinuation { continuation in
-            let gate = Gate(continuation)
-            connection.invalidationHandler = { gate.finish(nil) }
-            connection.interruptionHandler = { gate.finish(nil) }
-            guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in gate.finish(nil) }) as? HarborProxyAgentRPC else {
-                gate.finish(nil); return
-            }
-            Task.detached {
-                try? await Task.sleep(for: .seconds(8))
-                gate.finish(nil)
-            }
-            proxy.perform(request) { gate.finish($0) }
-        }
+        let data = try? await HarborProxyAgentTransport.send(request, over: connection, timeout: .seconds(8))
         connection.invalidate()
         guard let data, let reply = try? JSONDecoder().decode(HarborProxyAgentReply.self, from: data),
               reply.errorCode == nil, let snapshot = reply.snapshot else {
@@ -82,6 +63,11 @@ struct FixtureMain {
         }
         let encoder = JSONEncoder()
         print(String(decoding: try! encoder.encode(snapshot), as: UTF8.self))
+    }
+
+    private static func fixtureNode(_ id: String) -> HarborProxyNode {
+        .init(id: id, name: id, protocolName: "vless", host: "127.0.0.1", port: 9,
+              credential: "11111111-2222-4333-8444-555555555555")
     }
 }
 #else

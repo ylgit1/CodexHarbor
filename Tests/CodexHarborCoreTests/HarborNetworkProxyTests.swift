@@ -57,51 +57,6 @@ struct HarborNetworkProxyTests {
             current: managed, desired: withoutBypass) == [["-setproxybypassdomains", "Empty"]])
     }
 
-    @Test("Runtime outbound must match complete node identity, not UI selection")
-    func runtimeOutboundVerification() throws {
-        let node = HarborProxyNode(
-            name: "test", protocolName: "vless", host: "198.51.100.15",
-            port: 2096, credential: "00000000-0000-0000-0000-000000000001",
-            network: "ws", security: "tls", sni: "example.org",
-            headerHost: "cdn.example.org", path: "/ws", fingerprint: "chrome"
-        )
-        let config = try HarborXrayConfig.make(
-            node: node, httpPort: 18080, ruleMode: true, routeVerificationViaProxy: true
-        )
-        #expect(HarborProxyRuntimeIdentity.matches(configuration: config, node: node))
-        let document = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
-        let dns = try #require(document["dns"] as? [String: Any])
-        #expect(dns["queryStrategy"] as? String == "UseIPv4")
-        let dnsServers = try #require(dns["servers"] as? [[String: Any]])
-        #expect(dnsServers.map { $0["address"] as? String } == [
-            "https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"
-        ])
-        let routing = try #require(document["routing"] as? [String: Any])
-        let rules = try #require(routing["rules"] as? [[String: Any]])
-        #expect(rules.first?["inboundTag"] as? [String] == ["codexharbor-proxy-dns"])
-        #expect(rules.first?["outboundTag"] as? String == "proxy")
-        var changed = node
-        changed.id = "another-local-id"
-        changed.name = "Renamed profile"
-        #expect(HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        changed = node
-        changed.host = "198.51.100.20"
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        changed = node
-        changed.credential = "00000000-0000-0000-0000-000000000002"
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        changed = node
-        changed.sni = "different.example.org"
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        changed = node
-        changed.headerHost = "different.example.org"
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        changed = node
-        changed.path = "/changed"
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: config, node: changed))
-        #expect(!HarborProxyRuntimeIdentity.matches(configuration: Data("{}".utf8), node: node))
-    }
-
     @Test("A real-proxy failure retains its safe diagnostic reason")
     func failedRealProbeReason() {
         let result = HarborProxyProbeResult(
@@ -160,8 +115,8 @@ struct HarborNetworkProxyTests {
     @Test("Real proxy delay has bounded concurrency and request timeouts")
     func measuredProxyDurationLabel() {
         #expect(HarborProxyMeasurementLabel.measured(197) == "197 ms")
-        #expect(HarborProxyMeasurementLabel.explanation.contains("SOCKS5"))
-        #expect(HarborProxyMeasurementLabel.explanation.contains("v2rayN"))
+        #expect(HarborProxyMeasurementLabel.explanation.contains("Mihomo"))
+        #expect(HarborProxyMeasurementLabel.explanation.contains("HTTPS"))
         #expect(HarborProxyLatencyPolicy.parallelCount == 12)
         #expect(HarborProxyLatencyPolicy.requestTimeoutSeconds == 5)
         #expect(HarborProxyLatencyPolicy.realPingRequestCount == 2)
@@ -222,41 +177,6 @@ struct HarborNetworkProxyTests {
         let invalid = Data(#"{"SpeedTestItem":{"SpeedPingTestUrl":"file:///etc/passwd"}}"#.utf8)
         #expect(HarborProxyRealPingTarget.resolve(v2rayNConfigurationData: invalid)
                 == HarborProxyRealPingTarget.defaultURL)
-    }
-
-    @Test("Isolated real ping does not let routing rules bypass the node")
-    func realPingRoutesAllViaNode() throws {
-        let node = HarborProxyNode(name: "test", protocolName: "vless",
-            host: "node.example.com", port: 443,
-            credential: "00000000-0000-0000-0000-000000000001")
-        let data = try HarborXrayConfig.make(node: node, httpPort: 18080,
-            ruleMode: true, routeAllViaProxy: true)
-        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let routing = try #require(json["routing"] as? [String: Any])
-        let rules = try #require(routing["rules"] as? [[String: Any]])
-        #expect(rules.count == 1)
-        #expect(rules[0]["inboundTag"] as? [String] == ["codexharbor-proxy-dns"])
-        #expect(rules[0]["outboundTag"] as? String == "proxy")
-    }
-
-    @Test("Real ping batch uses one mixed inbound and matching outbound per node")
-    func realPingBatchConfiguration() throws {
-        let nodes = ["192.0.2.1", "192.0.2.2"].map { host in
-            HarborProxyNode(name: host, protocolName: "vless", host: host,
-                port: 443, credential: "00000000-0000-0000-0000-000000000001")
-        }
-        let data = try HarborXrayConfig.makeRealPingBatch(nodes: nodes, basePort: 18200)
-        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let inbounds = try #require(json["inbounds"] as? [[String: Any]])
-        let outbounds = try #require(json["outbounds"] as? [[String: Any]])
-        let routing = try #require(json["routing"] as? [String: Any])
-        let rules = try #require(routing["rules"] as? [[String: Any]])
-        #expect(inbounds.map { $0["port"] as? Int } == [18200, 18201])
-        #expect(inbounds.allSatisfy { $0["protocol"] as? String == "mixed" })
-        #expect(outbounds.map { $0["tag"] as? String } == ["proxy18200", "proxy18201"])
-        #expect(rules.map { $0["inboundTag"] as? [String] } == [["mixed18200"], ["mixed18201"]])
-        #expect(rules.map { $0["outboundTag"] as? String } == ["proxy18200", "proxy18201"])
-        #expect(HarborProxyLatencyPolicy.realPingBatchSize == 32)
     }
 
     @Test("Exit-region batches have a deadline even for very large subscriptions")
@@ -478,7 +398,7 @@ struct HarborNetworkProxyTests {
         #expect(HarborProxyCommunitySource.decodedAPIContents(Data("{}".utf8)) == nil)
     }
 
-    @Test("VPN Gate CSV supports quoted fields and keeps uncertain relays distinct")
+    @Test("VPN Gate CSV retains valid profiles without a country or candidate quota")
     func vpnGateCSV() throws {
         let profile = """
         remote 93.184.216.34 443
@@ -509,6 +429,17 @@ struct HarborNetworkProxyTests {
         #expect(node.network == "tcp")
         #expect(node.security == "vpngate-unverified")
         #expect(node.path == "JP")
+        #expect(node.vpnGateMetrics?.score == 100)
+        #expect(node.vpnGateMetrics?.ping == 20)
+        #expect(node.vpnGateMetrics?.speed == 30)
+        #expect(node.vpnGateMetrics?.sessions == 1)
+        #expect(node.vpnGateMetrics?.uptime == 2)
+        #expect(node.vpnGateMetrics?.totalUsers == 3)
+        var metadataOnly = node
+        metadataOnly.vpnGateMetrics = nil
+        #expect(metadataOnly.endpointSignature == node.endpointSignature)
+        let encodedNode = try JSONEncoder().encode(node)
+        #expect(try JSONDecoder().decode(HarborProxyNode.self, from: encodedNode).vpnGateMetrics == node.vpnGateMetrics)
         let config = try HarborMihomoConfig.make(node: node, httpPort: 18080)
         #expect(HarborMihomoConfig.matches(configuration: config, node: node))
         let json = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
@@ -551,6 +482,17 @@ struct HarborNetworkProxyTests {
         var changed = node
         changed.credential = "invalid"
         #expect(!HarborMihomoConfig.matches(configuration: config, node: changed))
+
+        let lines = (1...90).map { index in
+            let host = "93.184.216.\(index)"
+            let configuration = profile.replacingOccurrences(of: node.host, with: host)
+            let credential = Data(configuration.utf8).base64EncodedString()
+            return "volunteer-\(index),\(host),100,20,30,Japan,JP,1,2,3,4,5,\"operator, name\",ignored,\(credential)"
+        }
+        let fullList = HarborVPNGate.parse((lines + [lines[0]]).joined(separator: "\n"), subscriptionID: "vpn")
+        #expect(fullList.count == 90)
+        #expect(fullList.allSatisfy { HarborVPNGateProbePolicy.candidateKind(for: $0) == .volunteer })
+        #expect(Set(fullList.map(\.host)).count == 90)
     }
 
     @Test("Optional captured VPN Gate feed yields Mihomo-compatible profiles")
@@ -626,82 +568,125 @@ struct HarborNetworkProxyTests {
         #expect(Set(first).count == first.count)
     }
 
-    @Test("A pool rescan advances past the failed first batch and prioritizes home lines")
-    func vpnGateProbeRotation() {
-        let nodes = (0..<30).map { index in
-            HarborProxyNode(id: "relay-\(index)", name: "Relay \(index)",
-                            protocolName: "openvpn", host: "93.184.216.\(index + 1)",
-                            port: 443, credential: "profile", security: "vpngate-unverified",
-                            path: "JP", subscriptionID: "gate")
-        }
-        let failed = Dictionary(uniqueKeysWithValues: nodes.prefix(24).map {
-            ($0.id, HarborProxyProbeResult(milliseconds: nil, realTested: true,
-                                           consecutiveRealFailures: 2))
-        })
-        let home = [nodes[26].host: HarborProxyNetworkEvidence(kind: .residential, isp: "ISP")]
-        let picked = HarborVPNGateProbePolicy.select(
-            nodes: nodes, evidence: home, results: failed, limit: 4)
-        #expect(picked.first?.id == nodes[26].id)
-        #expect(picked.count == 4)
-        #expect(picked.allSatisfy { failed[$0.id] == nil })
-    }
-
-    @Test("VPN Gate retries direct failures when the tested underlay changes")
-    func vpnGateProbeRouteChange() throws {
-        let nodes = (0..<4).map { index in
-            HarborProxyNode(id: "relay-\(index)", name: "Relay \(index)",
-                            protocolName: "openvpn", host: "93.184.216.\(index + 1)",
-                            port: 443, credential: "profile", subscriptionID: "gate")
-        }
-        let results = [
-            nodes[0].id: HarborProxyProbeResult(
-                milliseconds: nil, realTested: true,
-                consecutiveRealFailures: 5, probeRouteID: "direct"),
-            nodes[1].id: HarborProxyProbeResult(
-                milliseconds: nil, realTested: true,
-                consecutiveRealFailures: 2, probeRouteID: "underlay:old")
-        ]
-        let picked = HarborVPNGateProbePolicy.select(
-            nodes: nodes, evidence: [:], results: results, limit: 4,
-            probeRouteID: "underlay:new")
-        #expect(Set(picked.map(\.id)) == Set(nodes.map(\.id)))
-        #expect(picked.prefix(2).map(\.id) == [nodes[0].id, nodes[1].id])
-
-        let stored = try JSONEncoder().encode(results[nodes[0].id]!)
-        #expect(try JSONDecoder().decode(HarborProxyProbeResult.self, from: stored)
-            .probeRouteID == "direct")
-        // Older encrypted state files have no route property.
-        var legacy = try JSONSerialization.jsonObject(with: stored) as! [String: Any]
+    @Test("VPN Gate probe routes survive reload and legacy records remain readable")
+    func vpnGateSavedProbeRoute() throws {
+        let result = HarborProxyProbeResult(milliseconds: 150, probeRouteID: "direct")
+        let stored = try JSONEncoder().encode(result)
+        #expect(try JSONDecoder().decode(HarborProxyProbeResult.self, from: stored).probeRouteID == "direct")
+        var legacy = try #require(JSONSerialization.jsonObject(with: stored) as? [String: Any])
         legacy.removeValue(forKey: "probeRouteID")
         let decoded = try JSONDecoder().decode(
             HarborProxyProbeResult.self, from: JSONSerialization.data(withJSONObject: legacy))
         #expect(decoded.probeRouteID == nil)
+        #expect(HarborVPNGateProbePolicy.lastMeasuredLatency(decoded, on: "direct") == nil)
     }
 
-    @Test("VPN Gate skips accepted WARP successes and rechecks stale or invalid routes fairly")
-    func vpnGateAcceptedRouteRotation() {
-        let nodes = (0..<6).map { index in
-            HarborProxyNode(id: "route-\(index)", name: "Relay \(index)",
-                            protocolName: "openvpn", host: "93.184.216.\(index + 1)",
-                            port: 443, credential: "profile", subscriptionID: "gate")
+    @Test("VPN Gate keeps and reorders actual latency across reloads and repeated tests")
+    func vpnGateSavedLatencyOrder() throws {
+        let nodes = (1...5).map { index in
+            HarborProxyNode(id: "relay-\(index)", name: "Relay \(index)", protocolName: "openvpn",
+                            host: "93.184.216.\(index)", port: 443, credential: "profile", subscriptionID: "gate")
         }
-        let now = Date.now
-        let results = [
-            nodes[0].id: HarborProxyProbeResult(milliseconds: 100, checkedAt: now, realTested: true,
-                                                probeRouteID: "warp:accepted"),
-            nodes[1].id: HarborProxyProbeResult(milliseconds: nil, checkedAt: now, realTested: true,
-                                                probeRouteID: "direct"),
-            nodes[2].id: HarborProxyProbeResult(milliseconds: nil, checkedAt: now.addingTimeInterval(-60),
-                                                realTested: true, probeRouteID: "warp:old"),
-            nodes[3].id: HarborProxyProbeResult(milliseconds: 200, checkedAt: now.addingTimeInterval(-120),
-                                                realTested: true, probeRouteID: "underlay:old"),
-            nodes[4].id: HarborProxyProbeResult(milliseconds: 90, checkedAt: now, realTested: true,
-                                                probeRouteID: "direct")
+        let route = "underlay:fixture"
+        let previousDay = Date.now.addingTimeInterval(-86_400)
+        var slow = HarborProxyProbeResult(milliseconds: 1400, checkedAt: previousDay, probeRouteID: route)
+        slow.vpnGateMeasurement = .init(firstResponseMilliseconds: 2800, attempts: 2,
+                                        successfulSamples: [1300, 1500], reusedTunnel: true)
+        var results = [
+            nodes[0].id: slow,
+            nodes[1].id: HarborProxyProbeResult(milliseconds: nil, realTested: true, probeRouteID: route),
+            nodes[2].id: HarborProxyProbeResult(milliseconds: 650, checkedAt: previousDay, probeRouteID: route),
+            nodes[3].id: HarborProxyProbeResult(milliseconds: 30, probeRouteID: "direct")
         ]
-        let picked = HarborVPNGateProbePolicy.select(
-            nodes: nodes, evidence: [:], results: results, limit: 4,
-            probeRouteID: "direct", acceptedSuccessfulIDs: [nodes[0].id, nodes[4].id])
-        #expect(picked.map(\.id) == [nodes[5].id, nodes[3].id, nodes[2].id, nodes[1].id])
+        func restoredOrder() throws -> [String] {
+            let data = try JSONEncoder().encode(results)
+            let saved = try JSONDecoder().decode([String: HarborProxyProbeResult].self, from: data)
+            return HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(nodes, results: saved.filter {
+                HarborVPNGateProbePolicy.lastMeasuredLatency($0.value, on: route) != nil
+            }).map(\.id)
+        }
+        #expect(slow.isStale())
+        #expect(HarborVPNGateProbePolicy.lastMeasuredLatency(slow, on: route) == 1400)
+        #expect(HarborVPNGateProbePolicy.lastMeasuredLatency(slow, on: nil) == nil)
+        #expect(try restoredOrder() == [nodes[2], nodes[0], nodes[1], nodes[3], nodes[4]].map(\.id))
+
+        results[nodes[0].id] = HarborProxyProbeResult(milliseconds: 400, probeRouteID: route)
+        results[nodes[2].id] = HarborProxyProbeResult(milliseconds: 900, probeRouteID: route)
+        #expect(try restoredOrder() == [nodes[0], nodes[2], nodes[1], nodes[3], nodes[4]].map(\.id))
+    }
+
+    @Test("VPN Gate retains partial samples and cold success without labeling them stable")
+    func vpnGatePartialSamples() throws {
+        let complete = HarborVPNGateMeasurement(firstResponseMilliseconds: 2_100, attempts: 2,
+            successfulSamples: [240, 100], reusedTunnel: true)
+        #expect(complete.status == .stable && complete.medianMilliseconds == 170)
+        #expect(complete.downloadCheck == nil)
+        let partial = HarborVPNGateMeasurement(firstResponseMilliseconds: 2_100, attempts: 3,
+            successfulSamples: [240, 100], reusedTunnel: true)
+        #expect(partial.medianMilliseconds == 170)
+        #expect(partial.successRate == 2.0 / 3)
+        #expect(partial.status == .intermittent)
+        let unproven = HarborVPNGateMeasurement(firstResponseMilliseconds: 2_100, attempts: 3,
+            successfulSamples: [350, 250, 290], reusedTunnel: false)
+        #expect(unproven.medianMilliseconds == nil)
+        #expect(unproven.status == .retry)
+        let coldOnly = HarborVPNGateMeasurement(firstResponseMilliseconds: 2_100, attempts: 3,
+            successfulSamples: [], reusedTunnel: true)
+        var result = HarborProxyProbeResult(milliseconds: nil, realTested: true, consecutiveRealFailures: 2,
+                                            probeRouteID: "direct")
+        result.vpnGateMeasurement = coldOnly
+        #expect(!result.isConfirmedUnavailable)
+        #expect(result.isAwaitingRetry)
+        #expect(try JSONDecoder().decode(HarborProxyProbeResult.self, from: JSONEncoder().encode(result)) == result)
+        #expect(!HarborProxyProbeIssue.targetFailure.countsAsNetworkFailure)
+        #expect(!HarborProxyProbeIssue.cancelled.countsAsNetworkFailure)
+    }
+
+    @Test("VPN Gate screens only volunteers and confirmed home networks")
+    func vpnGateExcludesHostingCandidates() {
+        func relay(_ id: String, host: String, security: String = "vpngate-unverified") -> HarborProxyNode {
+            HarborProxyNode(id: id, name: id, protocolName: "openvpn", host: host, port: 443,
+                credential: "profile", security: security, path: "JP")
+        }
+        let volunteer = relay("volunteer", host: "93.184.216.1")
+        let home = relay("home", host: "93.184.216.2")
+        let hosting = relay("hosting", host: "93.184.216.3")
+        let publisherHosting = relay("publisher", host: "93.184.216.4", security: "vpngate-datacenter")
+        let evidence: [String: HarborProxyNetworkEvidence] = [
+            home.host: .init(kind: .residential, isp: nil),
+            hosting.host: .init(kind: .hosting, isp: nil)
+        ]
+        let selected = [publisherHosting, hosting, home, volunteer].filter {
+            HarborVPNGateProbePolicy.candidateKind(for: $0, evidence: evidence[$0.host]) != nil
+        }
+        #expect(selected.map(\.id) == [home.id, volunteer.id])
+        #expect(HarborVPNGateProbePolicy.candidateKind(for: home, evidence: evidence[home.host]) == .residential)
+        #expect(HarborVPNGateProbePolicy.candidateKind(for: volunteer) == .volunteer)
+    }
+
+    @Test("Ordinary probe settings accept HTTPS hostnames and reject unauthenticated transports and credentials")
+    func ordinaryProbeAddress() {
+        #expect(HarborProxyRealPingTarget.validatedHTTPS("https://example.org/health") != nil)
+        #expect(HarborProxyRealPingTarget.validatedHTTPS("http://example.org/health") == nil)
+        #expect(HarborProxyRealPingTarget.validatedHTTPS("https://user:secret@example.org/health") == nil)
+        #expect(HarborProxyRealPingTarget.validatedHTTPS("https://127.0.0.1/health") == nil)
+    }
+
+    @Test("VPN Gate warm measurements expire without changing ordinary proxy cache lifetime")
+    func vpnGateWarmMeasurementExpiry() throws {
+        let now = Date.now
+        var warm = HarborProxyProbeResult(milliseconds: 120, checkedAt: now.addingTimeInterval(-301),
+                                          realTested: true, probeRouteID: "direct")
+        warm.coldStartMilliseconds = 2800
+        #expect(warm.isStale(now: now))
+        #expect(!warm.isUsable(on: "direct", now: now))
+        var ordinary = warm
+        ordinary.coldStartMilliseconds = nil
+        ordinary.probeRouteID = nil
+        #expect(!ordinary.isStale(now: now))
+        let decoded = try JSONDecoder().decode(HarborProxyProbeResult.self, from: JSONEncoder().encode(warm))
+        #expect(decoded.coldStartMilliseconds == 2800)
+        #expect(decoded.milliseconds == 120)
     }
 
     @Test("VPN Gate deadline includes discovery and multiple bounded route waves")
@@ -710,27 +695,37 @@ struct HarborNetworkProxyTests {
         let slow = HarborProxyLatencyPolicy.vpnGateBatchDeadlineSeconds(nodeCount: 24, parallelCount: 2)
         #expect(fast >= HarborWARPEndpoint.discoveryDeadlineSeconds + 6 * 28)
         #expect(slow > fast)
-        #expect(HarborProxyLatencyPolicy.vpnGateBatchDeadlineSeconds(nodeCount: 10_000, parallelCount: 0) <= 1_200)
+        let fullList = HarborProxyLatencyPolicy.vpnGateBatchDeadlineSeconds(nodeCount: 63, parallelCount: 2)
+        #expect(fullList >= 32 * 55)
+        #expect(fullList > slow)
     }
 
-    @Test("VPN Gate rotates oldest failed candidates when the whole pool failed")
-    func vpnGateFullyFailedRotation() {
-        let nodes = (0..<30).map { index in
-            HarborProxyNode(id: "relay-\(index)", name: "Relay \(index)",
-                            protocolName: "openvpn", host: "93.184.216.\(index + 1)",
-                            port: 443, credential: "profile", subscriptionID: "gate")
+    @Test("VPN Gate adopts the saved preference in the two-route picker")
+    func vpnGateRoutePreference() throws {
+        let decoder = JSONDecoder()
+        for (legacy, expected) in [
+            (#"{"direct":{}}"#, HarborVPNGateConnectionPreference.direct),
+            (#"{"warp":{}}"#, .currentNode),
+            (#"{"subscription":{"_0":"former-node"}}"#, .currentNode)
+        ] {
+            #expect(try decoder.decode(HarborVPNGateConnectionPreference.self, from: Data(legacy.utf8)) == expected)
+            #expect(try decoder.decode(HarborVPNGateConnectionPreference.self, from: JSONEncoder().encode(expected)) == expected)
         }
-        let old = Date(timeIntervalSince1970: 1_000)
-        let recent = Date(timeIntervalSince1970: 2_000)
-        let results = Dictionary(uniqueKeysWithValues: nodes.enumerated().map { index, node in
-            (node.id, HarborProxyProbeResult(
-                milliseconds: nil, checkedAt: index < 24 ? recent : old,
-                realTested: true, consecutiveRealFailures: 3, probeRouteID: "underlay:vless"))
-        })
-        let picked = HarborVPNGateProbePolicy.select(
-            nodes: nodes, evidence: [:], results: results, limit: 6,
-            probeRouteID: "underlay:vless")
-        #expect(picked.map(\.id) == nodes.suffix(6).map(\.id))
+    }
+
+    @Test("Mihomo keeps the configured HTTP port and adjacent SOCKS port")
+    func stableListenerPorts() throws {
+        #expect(HarborProxyPortPolicy.defaultHTTPPort == 18080)
+        #expect(HarborProxyPortPolicy.defaultSOCKSPort == 18081)
+        let port = try HarborProxyPortPolicy.validate(httpPort: 18082)
+        #expect(port == 18082)
+        #expect(throws: HarborProxyError.self) { try HarborProxyPortPolicy.validate(httpPort: 1023) }
+        #expect(throws: HarborProxyError.self) { try HarborProxyPortPolicy.validate(httpPort: 65535) }
+        let config = try HarborMihomoCatalog.configuration(httpPort: port, controllerPort: 19400,
+            secret: String(repeating: "x", count: 32), ruleMode: false, forcedDomains: [])
+        let json = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
+        #expect(json["port"] as? Int == 18082)
+        #expect(json["socks-port"] as? Int == 18083)
     }
 
     @Test("Optional VPN Gate network probe never touches the system proxy")
@@ -1139,9 +1134,9 @@ struct HarborNetworkProxyTests {
 
     @Test("Local listeners report ready without waiting for outbound HTTPS probes")
     func localStartupReadiness() {
-        #expect(HarborProxyStartupPolicy.canPublishListenerReady(xrayRunning: true, portsListening: true))
-        #expect(!HarborProxyStartupPolicy.canPublishListenerReady(xrayRunning: false, portsListening: true))
-        #expect(!HarborProxyStartupPolicy.canPublishListenerReady(xrayRunning: true, portsListening: false))
+        #expect(HarborProxyStartupPolicy.canPublishListenerReady(engineRunning: true, portsListening: true))
+        #expect(!HarborProxyStartupPolicy.canPublishListenerReady(engineRunning: false, portsListening: true))
+        #expect(!HarborProxyStartupPolicy.canPublishListenerReady(engineRunning: true, portsListening: false))
     }
 
     @Test("Node clicks remain selectable and the last click wins during a switch")
@@ -1169,172 +1164,40 @@ struct HarborNetworkProxyTests {
         #expect(queue.takeNext() == nil)
     }
 
-    @Test("A node click resumes system proxy takeover after clear")
-    func explicitConnectionIntent() {
-        #expect(HarborProxyConnectionIntent.shouldManageSystemProxy(
-            persistedPreference: false, userInitiated: true
-        ))
-        #expect(HarborProxyConnectionIntent.shouldManageSystemProxy(
-            persistedPreference: true, userInitiated: false
-        ))
-        #expect(!HarborProxyConnectionIntent.shouldManageSystemProxy(
-            persistedPreference: false, userInitiated: false
-        ))
-    }
-
-    @Test("Local proxy ports are stable and user-configurable")
-    func stableListenerPorts() throws {
-        #expect(HarborProxyPortPolicy.defaultHTTPPort == 18080)
-        #expect(HarborProxyPortPolicy.defaultSOCKSPort == 18081)
-        #expect(try HarborProxyPortPolicy.validate(httpPort: 18080) == 18080)
-        #expect(try HarborProxyPortPolicy.validate(httpPort: 18082) == 18082)
-        #expect(HarborProxyPortPolicy.socksPort(for: 18082) == 18083)
-        #expect(throws: HarborProxyError.self) {
-            try HarborProxyPortPolicy.validate(httpPort: 1023)
-        }
-        #expect(throws: HarborProxyError.self) {
-            try HarborProxyPortPolicy.validate(httpPort: 65535)
-        }
-        let node = HarborProxyNode(name: "test", protocolName: "vless",
-            host: "node.example.com", port: 443,
-            credential: "00000000-0000-0000-0000-000000000001")
-        let config = try HarborXrayConfig.make(node: node, httpPort: 18082, ruleMode: false)
-        let json = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
-        let listeners = try #require(json["inbounds"] as? [[String: Any]])
-        #expect(listeners.compactMap { $0["port"] as? Int } == [18082, 18083])
-    }
-
-    @Test("Xray creates loopback listeners and isolated routing")
-    func xrayConfiguration() throws {
-        let node = HarborProxyNode(name: "test", protocolName: "vless",
-            host: "node.example.com", port: 443,
-            credential: "00000000-0000-0000-0000-000000000001",
-            network: "ws", security: "tls", sni: "example.com",
-            headerHost: "host.example.com", path: "/proxy")
-        let bytes = try HarborXrayConfig.make(node: node, httpPort: 18080, ruleMode: true)
-        let object = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
-        let outbounds = try #require(object["outbounds"] as? [[String: Any]])
-        let stream = try #require(outbounds[0]["streamSettings"] as? [String: Any])
-        let ws = try #require(stream["wsSettings"] as? [String: Any])
-        #expect(ws["host"] as? String == "host.example.com")
-        #expect(ws["path"] as? String == "/proxy")
-        #expect(ws["headers"] == nil) // Xray deprecates headers.Host for WebSocket.
-        let listeners = try #require(object["inbounds"] as? [[String: Any]])
-        #expect(listeners.count == 2)
-        #expect(listeners.allSatisfy { ($0["listen"] as? String) == "127.0.0.1" })
-        #expect(listeners.compactMap { $0["port"] as? Int } == [18080, 18081])
-        let rules = try #require(object["routing"] as? [String: Any])
-        let entries = try #require(rules["rules"] as? [[String: Any]])
-        #expect(entries.count == 5)
-        #expect(entries[0]["inboundTag"] as? [String] == ["codexharbor-proxy-dns"])
-        #expect(entries[0]["outboundTag"] as? String == "proxy")
-        #expect(entries[1]["outboundTag"] as? String == "proxy")
-        #expect(entries[1]["domain"] as? [String] == ["domain:gitee.com", "domain:gitee.io"])
-        #expect(entries[2]["ip"] as? [String] == ["geoip:private"])
-        #expect(entries[3]["domain"] as? [String] == ["geosite:cn"])
-        #expect(entries[4]["ip"] as? [String] == ["geoip:cn"])
-        let all = try HarborXrayConfig.make(node: node, httpPort: 18080, ruleMode: false)
-        let other = try #require(JSONSerialization.jsonObject(with: all) as? [String: Any])
-        let allRules = try #require(other["routing"] as? [String: Any])
-        #expect((allRules["rules"] as? [[String: Any]])?.count == 3)
-        #expect((allRules["rules"] as? [[String: Any]])?.first?["outboundTag"] as? String == "proxy")
-    }
-
-    @Test("Health verification domains always use proxy before regional direct routes")
-    func healthVerificationRouting() throws {
-        let node = HarborProxyNode(name: "test", protocolName: "vless",
-            host: "test.example.com", port: 443,
-            credential: "00000000-0000-0000-0000-000000000001")
-        let data = try HarborXrayConfig.make(
-            node: node, httpPort: 18080, ruleMode: true,
-            routeVerificationViaProxy: true
-        )
-        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
-        let routing = try #require(json["routing"] as? [String: Any])
-        let rules = try #require(routing["rules"] as? [[String: Any]])
-        #expect(rules.first?["inboundTag"] as? [String] == ["codexharbor-proxy-dns"])
-        #expect(rules.first?["outboundTag"] as? String == "proxy")
-        #expect(rules.dropFirst().first?["domain"] as? [String] == HarborXrayConfig.verificationHosts)
-        #expect(HarborXrayConfig.verificationHosts == ["full:www.msftconnecttest.com"])
-        let custom = try HarborXrayConfig.make(
-            node: node, httpPort: 18080, ruleMode: true,
-            routeVerificationViaProxy: true, verificationHost: "www.example.com")
-        let customJSON = try #require(JSONSerialization.jsonObject(with: custom) as? [String: Any])
-        let customRouting = try #require(customJSON["routing"] as? [String: Any])
-        let customRules = try #require(customRouting["rules"] as? [[String: Any]])
-        #expect(customRules.dropFirst().first?["domain"] as? [String] == ["full:www.example.com"])
-        #expect(rules.dropFirst().contains { $0["domain"] as? [String] == ["geosite:cn"] })
-    }
-
-    @Test("Custom forced domains are validated and precede all direct routes")
-    func forcedDomainConfiguration() throws {
-        let node = HarborProxyNode(name: "fixture", protocolName: "vless",
-            host: "proxy.example.net", port: 443,
-            credential: "00000000-0000-0000-0000-000000000001")
-        let normalized = try HarborProxyDomainRules.normalized(
-            ["GITEE.COM", "*.gitee.com", "git.example.com", "Git.Example.com"]
-        )
-        #expect(normalized == ["gitee.com", "git.example.com"])
-        let config = try HarborXrayConfig.make(node: node, httpPort: 18080, ruleMode: true,
-                                              forcedProxyDomains: normalized)
-        let json = try #require(JSONSerialization.jsonObject(with: config) as? [String: Any])
-        let routing = try #require(json["routing"] as? [String: Any])
-        let rules = try #require(routing["rules"] as? [[String: Any]])
-        #expect(rules.dropFirst().first?["domain"] as? [String] == [
-            "domain:gitee.com", "domain:git.example.com"
-        ])
-        #expect(throws: HarborProxyError.self) {
-            try HarborProxyDomainRules.normalized(["https://gitee.com/owner/repo"])
-        }
-        #expect(throws: HarborProxyError.self) {
-            try HarborProxyDomainRules.normalized(["example.com", "geosite:cn"])
-        }
-        let disabled = try HarborXrayConfig.make(node: node, httpPort: 18080,
-                                                  ruleMode: true, forcedProxyDomains: [])
-        let disabledJSON = try #require(JSONSerialization.jsonObject(with: disabled) as? [String: Any])
-        let disabledRouting = try #require(disabledJSON["routing"] as? [String: Any])
-        #expect((disabledRouting["rules"] as? [[String: Any]])?.count == 4)
-    }
-
-    @Test("Installed Xray accepts generated rule-mode configuration when available")
-    func validatesActualXray() throws {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let bundled = home.appendingPathComponent("Library/Application Support/CodexHarbor/NetworkProxy")
-        let legacy = home.appendingPathComponent("Library/Application Support/v2rayN/bin")
-        let candidates = [
-            (directory: bundled, binary: bundled.appendingPathComponent("xray")),
-            (directory: legacy, binary: legacy.appendingPathComponent("xray/xray"))
-        ]
-        guard let installed = candidates.first(where: {
-            FileManager.default.isExecutableFile(atPath: $0.binary.path)
-                && FileManager.default.fileExists(atPath: $0.directory.appendingPathComponent("geosite.dat").path)
-                && FileManager.default.fileExists(atPath: $0.directory.appendingPathComponent("geoip.dat").path)
-        }) else { return }
-        let source = installed.directory
-        let binary = installed.binary
+    @Test("Bundled Mihomo accepts generated VLESS WebSocket TLS configuration")
+    func validatesActualMihomo() throws {
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Mihomo/\(arch)/mihomo")
+        try #require(FileManager.default.isExecutableFile(atPath: binary.path))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-mihomo-test-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
         let node = HarborProxyNode(name: "fixture", protocolName: "vless",
             host: "node.example.com", port: 443,
             credential: "00000000-0000-0000-0000-000000000001",
             network: "ws", security: "tls", sni: "node.example.com",
             headerHost: "node.example.com", path: "/")
-        let config = try HarborXrayConfig.make(node: node, httpPort: 18080,
-                                              ruleMode: true, routeVerificationViaProxy: true)
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString + ".json")
-        defer { try? FileManager.default.removeItem(at: destination) }
+        let port = 18150
+        let outbound = try HarborMihomoCatalog.outbound(for: node)
+        let config = try JSONSerialization.data(withJSONObject: [
+            "port": port, "bind-address": "127.0.0.1", "allow-lan": false,
+            "mode": "rule", "proxies": [outbound],
+            "rules": ["MATCH,\(HarborMihomoCatalog.internalName(for: node))"]
+        ] as [String: Any], options: [.withoutEscapingSlashes])
+        let destination = root.appendingPathComponent("config.json")
         try config.write(to: destination)
-        let process = Process()
-        process.executableURL = binary
-        process.arguments = ["run", "-test", "-config", destination.path]
-        process.currentDirectoryURL = source
-        process.environment = ProcessInfo.processInfo.environment.merging(["XRAY_LOCATION_ASSET": source.path]) { _, newer in newer }
-        let errorOutput = Pipe()
-        process.standardOutput = errorOutput
-        process.standardError = errorOutput
-        try process.run()
-        process.waitUntilExit()
-        let errorText = String(decoding: errorOutput.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        #expect(process.terminationStatus == 0, "Xray load issue: \(errorText)")
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        let check = try HarborProxyCommand.runBlocking(binary,
+            arguments: ["-t", "-d", root.path, "-f", destination.path],
+            timeout: 8, outputLimit: 16_384, captureDiagnostics: true)
+        #expect(check.status == 0, Comment(rawValue: String(decoding: check.data.prefix(800), as: UTF8.self)))
     }
 
     @Test("VLESS share link carries websocket and TLS settings")
@@ -1348,51 +1211,54 @@ struct HarborNetworkProxyTests {
         #expect(node.headerHost == "host.example.com")
     }
 
-    @Test("Optional live selected v2rayN node remains isolated from the macOS proxy")
+    @Test("Optional live imported v2rayN node uses isolated Mihomo")
     func liveSelectedNode() throws {
         guard ProcessInfo.processInfo.environment["HARBOR_LIVE_PROXY_SMOKE"] == "1" else { return }
         let base = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/v2rayN")
         let imported = try HarborV2rayNReader.read(at: base)
-        guard let selected = imported.nodes.first(where: { $0.id == imported.selectedID }) else {
-            Issue.record("当前 v2rayN 节点不存在或不是受支持格式")
-            return
+        let node = try #require(imported.nodes.first(where: { $0.id == imported.selectedID }))
+        #if arch(arm64)
+        let arch = "arm64"
+        #else
+        let arch = "x86_64"
+        #endif
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Mihomo/\(arch)/mihomo")
+        try #require(FileManager.default.isExecutableFile(atPath: binary.path))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-mihomo-test-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let port = try #require((18150...18200).first { !HarborLoopbackTCP.isListening($0) })
+        let outbound = try HarborMihomoCatalog.outbound(for: node)
+        let config = try JSONSerialization.data(withJSONObject: [
+            "port": port, "bind-address": "127.0.0.1", "allow-lan": false,
+            "mode": "rule", "proxies": [outbound],
+            "rules": ["MATCH,\(HarborMihomoCatalog.internalName(for: node))"]
+        ] as [String: Any], options: [.withoutEscapingSlashes])
+        let destination = root.appendingPathComponent("config.json")
+        try config.write(to: destination)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["-d", root.path, "-f", destination.path]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+        for _ in 0..<50 where !HarborLoopbackTCP.isListening(port) && process.isRunning {
+            Thread.sleep(forTimeInterval: 0.1)
         }
-        let native = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/CodexHarbor/Proxy/xray/xray")
-        let embedded = base.appendingPathComponent("bin/xray/xray")
-        let binary = FileManager.default.isExecutableFile(atPath: native.path) ? native : embedded
-        let config = try HarborXrayConfig.make(node: selected, httpPort: 18150, ruleMode: true)
-        let path = FileManager.default.temporaryDirectory
-            .appendingPathComponent("harbor-proxy-smoke-" + UUID().uuidString + ".json")
-        try config.write(to: path, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
-        defer { try? FileManager.default.removeItem(at: path) }
-
-        let xray = Process()
-        xray.executableURL = binary
-        xray.arguments = ["run", "-config", path.path]
-        xray.environment = ProcessInfo.processInfo.environment.merging([
-            "XRAY_LOCATION_ASSET": base.appendingPathComponent("bin").path
-        ]) { _, new in new }
-        xray.standardOutput = FileHandle.nullDevice
-        xray.standardError = FileHandle.nullDevice
-        try xray.run()
-        defer { if xray.isRunning { xray.terminate() } }
-        Thread.sleep(forTimeInterval: 1.5)
-        #expect(xray.isRunning)
-        let curl = Process()
-        curl.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-        curl.arguments = ["-q", "--fail", "--silent", "--noproxy", "",
-                          "--proxy", "http://127.0.0.1:18150",
-                          "--connect-timeout", "3", "--max-time", "9",
-                          "--output", "/dev/null",
-                          "https://www.apple.com/library/test/success.html"]
-        curl.standardError = FileHandle.nullDevice
-        curl.standardOutput = FileHandle.nullDevice
-        try curl.run()
-        curl.waitUntilExit()
-        #expect(curl.terminationStatus == 0, "选中节点无法完成独立代理联网；macOS 系统代理未更改")
+        try #require(process.isRunning && HarborLoopbackTCP.isListening(port))
+        let curl = try HarborProxyCommand.runBlocking(URL(fileURLWithPath: "/usr/bin/curl"),
+            arguments: ["-q", "--fail", "--silent", "--noproxy", "",
+                        "--proxy", "http://127.0.0.1:\(port)", "--connect-timeout", "3",
+                        "--max-time", "9", "--output", "/dev/null",
+                        "https://www.apple.com/library/test/success.html"],
+            timeout: 12, outputLimit: 1024)
+        #expect(curl.status == 0)
     }
 
     @Test("v2rayN SQLite reader imports supported nodes read-only, preserving source")

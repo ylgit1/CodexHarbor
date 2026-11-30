@@ -9,6 +9,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -76,11 +77,15 @@ def main():
             run(["/usr/bin/codesign", "--force", "--sign", signer,
                  *(keychain_args if signer != "-" else []), "--identifier", identifier, path], timeout=30)
             run(["/usr/bin/codesign", "--verify", "--strict", path])
-        for port in range(28000, 28999, 2):
+        resident = "--resident" in sys.argv[1:]
+        if resident:
+            shutil.copy2(ROOT / "Resources" / "Mihomo" / "arm64" / "mihomo", root / "mihomo")
+        for port in range(28000, 28996, 4):
             try:
-                with socket.socket() as a, socket.socket() as b:
+                with socket.socket() as a, socket.socket() as b, socket.socket() as c:
                     a.bind(("127.0.0.1", port))
                     b.bind(("127.0.0.1", port + 1))
+                    c.bind(("127.0.0.1", port + 2))
                 break
             except OSError:
                 continue
@@ -129,6 +134,56 @@ def main():
         try:
             run(["/bin/launchctl", "bootstrap", domain, plist])
             registered = True
+            if resident:
+                snapshot = rpc(client, "resident-start")
+                state = snapshot["mihomoResident"]
+                assert state["ready"] and state["selectedID"] == "a" and state["httpPort"] == port
+                assert marker.is_file() and listening()
+                core_pid = state["pid"]
+                signature_a = state["selectedEndpointSignature"]
+                revision = state["catalogRevision"]
+                assert len(signature_a) == 64 and revision
+                assert state["routingPolicy"] == {"ruleMode": False, "forcedDomains": [], "localHostAddresses": {}}
+                old_pid = pid()
+                assert old_pid is not None
+                rpc(wrong, "resident-stop", expected=False)
+                rpc(adhoc, "resident-stop", expected=False)
+                assert rpc(client, "inspect")["mihomoResident"]["pid"] == core_pid
+                state = rpc(client, "resident-select-b")["mihomoResident"]
+                assert state["selectedID"] == "b" and state["pid"] == core_pid
+                # Fixture a and b use the same endpoint, so the signature
+                # is equal while the distinct internal IDs are still preserved.
+                signature_b = state["selectedEndpointSignature"]
+                assert signature_b == signature_a and state["catalogRevision"] == revision
+                state = rpc(client, "resident-update")["mihomoResident"]
+                assert state["selectedID"] == "b" and state["pid"] == core_pid
+                assert state["selectedEndpointSignature"] == signature_b
+                assert state["catalogRevision"] != revision
+                updated_revision = state["catalogRevision"]
+                print("PASS: authenticated resident XPC, rejected peers, same-core select and Provider update", flush=True)
+                # Only the temporary fixture job is signalled.
+                run(["/bin/launchctl", "kill", "SIGKILL", service])
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    if pid() and pid() != old_pid and listening():
+                        break
+                    time.sleep(0.25)
+                else:
+                    raise RuntimeError("Resident fixture launchd recovery timed out")
+                state = rpc(client, "inspect")["mihomoResident"]
+                assert state["ready"] and state["selectedID"] == "b" and state["httpPort"] == port
+                recovered_pid = state["pid"]
+                assert state["selectedEndpointSignature"] == signature_b
+                assert state["catalogRevision"] == updated_revision
+                print("PASS: launchd restarted Agent, restored selected node and fixed entry; core "
+                      + ("adopted" if recovered_pid == core_pid else "restarted"), flush=True)
+                state = rpc(client, "resident-select-c")["mihomoResident"]
+                assert state["selectedID"] == "c" and state["pid"] == recovered_pid
+                snapshot = rpc(client, "resident-stop")
+                assert snapshot.get("mihomoResident") is None and not marker.exists()
+                assert not listening() and not (root / "mihomo-resident.json").exists()
+                print("PASS: explicit resident stop released listeners and recovery journal", flush=True)
+                return
             snapshot = rpc(client, "open")
             assert snapshot["gateways"][0]["port"] == port and snapshot["gateways"][0]["ready"]
             assert marker.is_file() and listening()
@@ -164,7 +219,36 @@ def main():
             info = run(["/bin/launchctl", "print", service], check=False)
             if info.returncode == 0:
                 raise RuntimeError("Temporary job still registered: " + service)
-        print("PASS: temporary LaunchAgent unloaded; production job untouched", flush=True)
+            if resident:
+                # Emergency cleanup only for the unique fixture executable
+                # and its own private runtime directory, never production.
+                def fixture_children():
+                    processes = run(["/bin/ps", "-axww", "-o", "uid=", "-o", "pid=", "-o", "command="]).stdout
+                    prefix = str(root / "mihomo") + " -d " + str(root / "resident-")
+                    result = []
+                    for line in processes.splitlines():
+                        fields = line.split(maxsplit=2)
+                        if len(fields) == 3 and fields[0] == str(os.getuid()) and fields[2].startswith(prefix):
+                            result.append(int(fields[1]))
+                    return result
+                for _ in range(20):
+                    children = fixture_children()
+                    if not children:
+                        break
+                    time.sleep(0.1)
+                else:
+                    for child in fixture_children():
+                        try:
+                            os.kill(child, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                    for _ in range(20):
+                        if not fixture_children():
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError("Temporary resident child still exists")
+            print("PASS: temporary LaunchAgent unloaded; production job untouched", flush=True)
 
 
 if __name__ == "__main__":

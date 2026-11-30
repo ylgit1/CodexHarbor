@@ -15,28 +15,19 @@ public enum HarborGatewayConfiguration {
         return address == "::1" || address.hasPrefix("127.") || address.hasPrefix("::ffff:127.")
     }
 
-    public static func protectXray(_ data: Data, ports: Set<Int>, aliases: [String] = []) throws -> Data {
-        guard var config = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              var routing = config["routing"] as? [String: Any],
-              let existing = routing["rules"] as? [[String: Any]],
-              var outbounds = config["outbounds"] as? [[String: Any]] else {
-            throw HarborProxyError.invalid("固定入口 Xray 配置无效")
+    public static func conflictsWithLocalListener(host: String, port: Int, httpPort: Int,
+                                                  hosts: [String: [String]] = [:],
+                                                  controllerPort: Int? = nil) -> Bool {
+        guard port == httpPort || port == httpPort + 1 || port == controllerPort ||
+              (19400...19999).contains(port) else { return false }
+        func isLocalEndpoint(_ address: String) -> Bool {
+            if isLoopback(address) { return true }
+            let normalized = HarborIPAddress.normalizedLiteral(address)
+            return normalized == "0.0.0.0" || normalized == "::"
         }
-        let protected = validPorts(ports).map(String.init).joined(separator: ",")
-        guard !protected.isEmpty else { throw HarborProxyError.invalid("固定入口端口无效") }
-        let denied = "codexharbor-gateway-denied"
-        let localDomains = ["domain:localhost"] + aliases.map { "full:\($0)" }
-        let rules: [[String: Any]] = [
-            ["type": "field", "ip": ["127.0.0.0/8", "::1/128"],
-             "port": protected, "outboundTag": denied],
-            ["type": "field", "domain": localDomains, "port": protected, "outboundTag": denied],
-            ["type": "field", "domain": verificationHosts.map { "full:\($0)" }, "outboundTag": "proxy"]
-        ]
-        outbounds.append(["protocol": "blackhole", "tag": denied])
-        config["outbounds"] = outbounds
-        routing["rules"] = rules + existing
-        config["routing"] = routing
-        return try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys])
+        if isLocalEndpoint(host) { return true }
+        let name = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return hosts[name]?.contains(where: isLocalEndpoint) == true
     }
 
     public static func protectMihomo(_ data: Data, ports: Set<Int>, aliases: [String] = [], verificationOutbound: String = "selected") throws -> Data {

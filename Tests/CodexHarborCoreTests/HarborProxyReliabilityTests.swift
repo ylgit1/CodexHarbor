@@ -6,6 +6,34 @@ import Testing
 
 @Suite("Network proxy failure and recovery")
 struct HarborProxyReliabilityTests {
+    @Test("Download samples exclude setup time and preserve a bounded partial transfer")
+    func downloadSamples() throws {
+        let complete = try HarborProxyDownload.sample(status: 0, metrics: "200 4194304 6.0 8.0")
+        #expect(complete.isComplete)
+        #expect(complete.mebibytesPerSecond == 2)
+        let partial = try HarborProxyDownload.sample(status: 28, metrics: "200 524288 30.0 45.0")
+        #expect(!partial.isComplete)
+        #expect(partial.bytes == 524288)
+        #expect(abs(partial.mebibytesPerSecond - 0.5 / 15) < 0.0001)
+        #expect(throws: HarborProxyError.self) {
+            try HarborProxyDownload.sample(status: 28, metrics: "200 1000 30.0 45.0")
+        }
+        #expect(throws: HarborProxyError.self) {
+            try HarborProxyDownload.sample(status: 0, metrics: "403 4194304 6.0 8.0")
+        }
+    }
+
+    @Test("Screening accepts a complete 128 KiB download and rejects a truncated sample")
+    func screeningDownloadSample() throws {
+        let size = HarborVPNGateProbePolicy.downloadSampleBytes
+        let sample = try HarborProxyDownload.sample(status: 0, metrics: "200 131072 1.0 3.0", requestedBytes: size)
+        #expect(sample.isComplete)
+        #expect(sample.mebibytesPerSecond * 1_048_576 == 65_536)
+        #expect(throws: HarborProxyError.self) {
+            try HarborProxyDownload.sample(status: 28, metrics: "200 65536 1.0 5.0", requestedBytes: size)
+        }
+    }
+
     @Test("Loopback readiness waits for asynchronous connects and rejects closed listeners")
     func loopbackReadiness() throws {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -155,6 +183,13 @@ struct HarborProxyReliabilityTests {
             ["*", "*.example.test", "example.test", "private.test"], automatic: ["nas.internal", "NAS.internal"],
             forced: ["api.example.test"])
         #expect(bypass == ["example.test", "private.test", "nas.internal"])
+        let nativeBypass = HarborSystemProxyNetworkSetup.desiredBypass(
+            ["*.example.test", "private.test"], automatic: ["localhost"], forced: [])
+        #expect(nativeBypass == ["*.example.test", "private.test", "localhost"])
+        #expect(HarborSystemProxyNetworkSetup.forcedDomainConflicts(
+            ["api.example.test", "other.test"], bypass: nativeBypass) == ["api.example.test"])
+        #expect(HarborProxyDomainRules.localHostAddresses(in: "203.0.113.42 workspace.test",
+            includePublicAddresses: true) == ["workspace.test": ["203.0.113.42"]])
     }
 
     @Test("Rotation preserves the running profile and transfers its favorite without reusing its ID")
@@ -187,18 +222,19 @@ struct HarborProxyReliabilityTests {
         #endif
         let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources")
-        let xray = resources.appendingPathComponent("Xray/\(architecture)")
+        let geo = resources.appendingPathComponent("GeoData/\(architecture)")
         let mihomo = resources.appendingPathComponent("Mihomo/\(architecture)/mihomo")
-        guard FileManager.default.isExecutableFile(atPath: mihomo.path),
-              FileManager.default.isExecutableFile(atPath: xray.appendingPathComponent("xray").path) else { return }
+        try #require(FileManager.default.isExecutableFile(atPath: mihomo.path))
+        try #require(FileManager.default.fileExists(atPath: geo.appendingPathComponent("geoip.dat").path))
+        try #require(FileManager.default.fileExists(atPath: geo.appendingPathComponent("geosite.dat").path))
         let fm = FileManager.default
         let directory = fm.temporaryDirectory.appendingPathComponent("harbor-routing-\(UUID().uuidString)")
         try fm.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? fm.removeItem(at: directory) }
         try fm.createSymbolicLink(at: directory.appendingPathComponent("GeoIP.dat"),
-                                  withDestinationURL: xray.appendingPathComponent("geoip.dat"))
+                                  withDestinationURL: geo.appendingPathComponent("geoip.dat"))
         try fm.createSymbolicLink(at: directory.appendingPathComponent("GeoSite.dat"),
-                                  withDestinationURL: xray.appendingPathComponent("geosite.dat"))
+                                  withDestinationURL: geo.appendingPathComponent("geosite.dat"))
         let file = directory.appendingPathComponent("dry-config.json")
         let certificate = directory.appendingPathComponent("fixture.crt")
         let privateKey = directory.appendingPathComponent("fixture.key")
@@ -240,15 +276,18 @@ struct HarborProxyReliabilityTests {
 
         let ordinary = HarborProxyNode(name: "test", protocolName: "vless", host: "192.0.2.2", port: 443,
                                       credential: "00000000-0000-0000-0000-000000000001")
-        let ordinaryConfig = try HarborXrayConfig.make(node: ordinary, httpPort: 19202, ruleMode: true,
-            forcedProxyDomains: ["proxy.example.test"], routeVerificationViaProxy: true,
-            verificationHost: "health.example.test", localHosts: ["nas.internal"])
-        try HarborGatewayConfiguration.protectXray(ordinaryConfig,
+        var outbound = try HarborMihomoCatalog.outbound(for: ordinary)
+        outbound["name"] = "selected"
+        let ordinaryConfig = try JSONSerialization.data(withJSONObject: [
+            "port": 19202, "socks-port": 19203, "bind-address": "127.0.0.1",
+            "allow-lan": false, "mode": "rule", "proxies": [outbound],
+            "rules": ["DOMAIN,proxy.example.test,selected", "MATCH,selected"]
+        ] as [String: Any], options: [.withoutEscapingSlashes])
+        try HarborGatewayConfiguration.protectMihomo(ordinaryConfig,
             ports: [18080, 18081, 19202, 19203], aliases: ["nas.internal"]).write(to: file)
-        let check = try HarborProxyCommand.runBlocking(xray.appendingPathComponent("xray"),
-            arguments: ["run", "-test", "-config", file.path], timeout: 8, outputLimit: 16_384,
-            captureDiagnostics: true,
-            environment: ProcessInfo.processInfo.environment.merging(["XRAY_LOCATION_ASSET": xray.path]) { _, new in new })
+        let check = try HarborProxyCommand.runBlocking(mihomo,
+            arguments: ["-t", "-d", directory.path, "-f", file.path], timeout: 8, outputLimit: 16_384,
+            captureDiagnostics: true)
         #expect(check.status == 0, Comment(rawValue: String(decoding: check.data.prefix(800), as: UTF8.self)))
     }
 

@@ -55,10 +55,9 @@ verify_static_install() {
   [[ -x "$helper_path" ]] || return 1
   [[ -x "$installed_app_path/Contents/Helpers/HarborProxyAgent" ]] || return 1
   [[ -x "$installed_app_path/Contents/Helpers/HarborUsageCardAgent" ]] || return 1
-  [[ -x "$installed_app_path/Contents/Resources/Xray/$(uname -m)/xray" ]] || return 1
   [[ -x "$installed_app_path/Contents/Resources/Mihomo/$(uname -m)/mihomo" ]] || return 1
-  [[ -f "$installed_app_path/Contents/Resources/Xray/$(uname -m)/geoip.dat" ]] || return 1
-  [[ -f "$installed_app_path/Contents/Resources/Xray/$(uname -m)/geosite.dat" ]] || return 1
+  [[ -f "$installed_app_path/Contents/Resources/Mihomo/$(uname -m)/geoip.dat" ]] || return 1
+  [[ -f "$installed_app_path/Contents/Resources/Mihomo/$(uname -m)/geosite.dat" ]] || return 1
   read_expected_catalog || return 1
 }
 

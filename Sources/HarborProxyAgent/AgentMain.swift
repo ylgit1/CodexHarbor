@@ -15,11 +15,11 @@ struct HarborProxyAgentMain {
         // job, system proxy or Keychain. The normal entry takes no arguments.
         guard CommandLine.arguments.count == 1 else { exit(64) }
         let runtime = HarborProxyAgentRuntime()
-        await runtime.start()
         let listener = NSXPCListener(machServiceName: HarborProxyAgentConstants.label)
         let delegate = AgentListenerDelegate(runtime: runtime)
         listener.delegate = delegate
         listener.resume()
+        await runtime.start()
         // Retain listener/delegate for the entire launchd service lifetime.
         while true {
             try? await Task.sleep(for: .seconds(3600))

@@ -186,6 +186,9 @@ cp "$build_root/release/CodexHarbor" "$staging_app_path/Contents/MacOS/CodexHarb
 cp "$build_root/release/HarborChatGPTAgent" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent"
 cp "$build_root/release/HarborUsageCardAgent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"
 cp "$build_root/release/HarborProxyAgent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
+mkdir -p "$staging_app_path/Contents/Library/LaunchAgents"
+cp "$project_root/Resources/com.codexharbor.proxy-agent.plist" "$staging_app_path/Contents/Library/LaunchAgents/"
+/usr/bin/plutil -lint "$staging_app_path/Contents/Library/LaunchAgents/com.codexharbor.proxy-agent.plist"
 cp "$project_root/Resources/Info.plist" "$staging_app_path/Contents/Info.plist"
 # Stamp builds with a monotonic revision and exact Git commit.
 build_number="$(git -C "$project_root" rev-list --count HEAD 2>/dev/null || echo 13)"
@@ -219,35 +222,21 @@ if [[ -d "$project_root/Resources/Dashboard" ]]; then
   cp "$project_root/Resources/Dashboard/"* "$staging_app_path/Contents/Resources/Dashboard/"
 fi
 host_arch="$(uname -m)"
-xray_source="$project_root/Resources/Xray/$host_arch"
-xray_destination="$staging_app_path/Contents/Resources/Xray/$host_arch"
-checksum_manifest="$xray_source/SHA256SUMS"
-if [[ ! -f "$checksum_manifest" ]]; then
-  echo "缺少内置 Xray 校验清单：$checksum_manifest" >&2
-  exit 7
-fi
-for required in xray geoip.dat geosite.dat; do
-  if [[ ! -f "$xray_source/$required" ]]; then
-    echo "缺少内置 Xray 资源：$xray_source/$required" >&2
+geo_source="$project_root/Resources/GeoData/$host_arch"
+geo_manifest="$geo_source/SHA256SUMS"
+for required in geoip.dat geosite.dat; do
+  if [[ ! -f "$geo_manifest" || ! -f "$geo_source/$required" ]]; then
+    echo "缺少内置地区资源：$required" >&2
     exit 7
   fi
-  expected_checksum="$(/usr/bin/awk -v name="$required" '$2 == name { print $1 }' "$checksum_manifest")"
-  actual_checksum="$(/usr/bin/openssl dgst -sha256 -r "$xray_source/$required" | /usr/bin/awk '{ print $1 }')"
+  expected_checksum="$(/usr/bin/awk -v name="$required" '$2 == name { print $1 }' "$geo_manifest")"
+  actual_checksum="$(/usr/bin/openssl dgst -sha256 -r "$geo_source/$required" | /usr/bin/awk '{ print $1 }')"
   if [[ -z "$expected_checksum" || "$actual_checksum" != "$expected_checksum" ]]; then
-    echo "内置 Xray 资源校验失败：$required" >&2
+    echo "内置地区资源校验失败：$required" >&2
     exit 7
   fi
 done
-mkdir -p "$xray_destination"
-cp "$xray_source/xray" "$xray_source/geoip.dat" "$xray_source/geosite.dat" "$xray_destination/"
-chmod 755 "$xray_destination/xray"
-chmod 644 "$xray_destination/geoip.dat" "$xray_destination/geosite.dat"
-if [[ "$(/usr/bin/lipo -archs "$xray_destination/xray")" != *"$host_arch"* ]]; then
-  echo "内置 Xray 与当前构建架构不匹配：$host_arch" >&2
-  exit 7
-fi
-"$xray_destination/xray" version >/dev/null
-echo "==> 已内置 Xray、GeoIP、GeoSite（$host_arch），安装后无需下载"
+
 mihomo_source="$project_root/Resources/Mihomo/$host_arch"
 mihomo_destination="$staging_app_path/Contents/Resources/Mihomo/$host_arch"
 if [[ ! -f "$mihomo_source/mihomo" || ! -f "$mihomo_source/SHA256SUMS" ]]; then
@@ -261,11 +250,16 @@ if [[ -z "$mihomo_expected" || "$mihomo_actual" != "$mihomo_expected" ]]; then
   exit 7
 fi
 mkdir -p "$mihomo_destination"
-cp "$mihomo_source/mihomo" "$mihomo_destination/mihomo"
-cp "$project_root/Resources/Mihomo/LICENSE" "$staging_app_path/Contents/Resources/Mihomo/LICENSE"
+cp "$mihomo_source/mihomo" "$geo_source/geoip.dat" "$geo_source/geosite.dat" "$mihomo_destination/"
+chmod 644 "$mihomo_destination/geoip.dat" "$mihomo_destination/geosite.dat"
+cp "$project_root/Resources/GeoData/README.md" "$mihomo_destination/GeoData-README.md"
+cp "$geo_manifest" "$mihomo_destination/GeoData-SHA256SUMS"
+cp "$project_root/Resources/Mihomo/LICENSE" "$project_root/Resources/Mihomo/README.md" "$staging_app_path/Contents/Resources/Mihomo/"
+mkdir -p "$staging_app_path/Contents/Resources/Yams"
+cp "$project_root/Resources/Yams/LICENSE" "$project_root/Resources/Yams/LICENSE-libyaml" "$staging_app_path/Contents/Resources/Yams/"
 chmod 755 "$mihomo_destination/mihomo"
 "$mihomo_destination/mihomo" -v >/dev/null
-echo "==> 已内置 Mihomo OpenVPN 内核（$host_arch）"
+echo "==> 已内置 Mihomo 与地区资源（$host_arch）"
 chmod 755 "$staging_app_path/Contents/MacOS/CodexHarbor" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
 # Sign nested executables first, then the enclosing app. Avoid --deep when
 # signing: it can re-sign nested code with an unexpected identity.
@@ -273,7 +267,6 @@ sign_options=()
 if [[ "$sign_identity" == "Developer ID Application:"* ]]; then
   sign_options=(--options runtime --timestamp)
 fi
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.xray" "$xray_destination/xray"
 codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.mihomo" "$mihomo_destination/mihomo"
 codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.agent" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent"
 codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.usage-card-agent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"

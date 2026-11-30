@@ -38,16 +38,11 @@ public enum HarborProxyRegion: String, CaseIterable, Sendable {
     }
 }
 
-/// Real-delay probes share one Xray batch, as in v2rayN.
+/// Bounds for shared Mihomo measurement resources.
 public enum HarborProxyLatencyPolicy {
-    // A batch shares one Xray process, so HTTP probes are inexpensive. Thirty-two
-    // concurrent nodes keeps large subscriptions responsive without creating
-    // one process per node or flooding the target with every node at once.
     public static let parallelCount = 12
 
-    /// An OpenVPN probe owns an isolated Mihomo process (unlike the shared
-    /// Xray real-ping batch). Bound concurrency by CPU and RAM so a large
-    /// VPN Gate pool can run in parallel without starving the active proxy.
+    /// Bound concurrent OpenVPN handshakes by available CPU and memory.
     public static func openVPNParallelCount(processors: Int, physicalMemory: UInt64) -> Int {
         let gib: UInt64 = 1_024 * 1_024 * 1_024
         let memoryLimit = physicalMemory >= 16 * gib ? 4 : (physicalMemory >= 8 * gib ? 3 : 2)
@@ -59,14 +54,15 @@ public enum HarborProxyLatencyPolicy {
     public static let probeRequestLimit = 12
     public static let batchDeadlineSeconds = 300
 
-    /// Reserve time for WARP discovery and every relay verification wave,
-    /// including alternative routes. Large manual sweeps remain cancellable.
+    /// A watchdog for all requested relays. Each attempt has its own limits,
+    /// and a large selection must still give every candidate a turn.
     public static func vpnGateBatchDeadlineSeconds(nodeCount: Int, parallelCount: Int) -> Int {
         let concurrency = max(1, min(temporaryEngineLimit, parallelCount))
-        let boundedCount = min(96, max(0, nodeCount))
+        let overhead = HarborWARPEndpoint.discoveryDeadlineSeconds + 45
+        let secondsPerWave = 120
+        let boundedCount = min((Int.max - overhead) / secondsPerWave, max(0, nodeCount))
         let waves = (boundedCount + concurrency - 1) / concurrency
-        return min(1_200, max(batchDeadlineSeconds,
-                            HarborWARPEndpoint.discoveryDeadlineSeconds + 45 + waves * 90))
+        return max(batchDeadlineSeconds, overhead + waves * secondsPerWave)
     }
     public static let standaloneParallelCount = 2
     // v2rayN ConnectionHandler.GetRealPingTime uses Global.LocalFetch (5s)
@@ -83,6 +79,24 @@ public enum HarborProxyLatencyPolicy {
     public static let activeHealthCheckInterval: TimeInterval = 5 * 60
     public static let staleRealResultInterval: TimeInterval = 24 * 60 * 60
     public static let failedRetryIntervals: [TimeInterval] = [10 * 60, 60 * 60, 6 * 60 * 60, 24 * 60 * 60]
+}
+
+public struct HarborProxyProbeLimits: Codable, Equatable, Sendable {
+    public var ordinaryParallelism = 12
+    public var ordinaryTimeout = 5
+    public var vpnGateParallelism = 2
+    public var vpnGateTimeout = 32
+
+    public init() {}
+
+    public func bounded() -> Self {
+        var result = self
+        result.ordinaryParallelism = min(HarborProxyLatencyPolicy.parallelCount, max(1, ordinaryParallelism))
+        result.ordinaryTimeout = min(20, max(1, ordinaryTimeout))
+        result.vpnGateParallelism = min(HarborProxyLatencyPolicy.temporaryEngineLimit, max(1, vpnGateParallelism))
+        result.vpnGateTimeout = min(32, max(30, vpnGateTimeout))
+        return result
+    }
 }
 
 /// Keeps a fixed number of probes in flight without waiting for a whole wave.
@@ -138,11 +152,21 @@ public enum HarborProxyMeasurementLabel {
     }
 
     public static let explanation =
-        "参照 v2rayN：通过独立 Xray 的 SOCKS5 代理请求同一测速地址两次，显示较低延迟；不等同于下载带宽"
+        "使用 Mihomo 的实际节点出站请求 HTTPS 测速目标"
 }
 
 public enum HarborProxyRealPingTarget {
     public static let defaultURL = URL(string: "https://www.google.com/generate_204")!
+
+    public static func validatedHTTPS(_ raw: String) -> URL? {
+        guard raw.utf8.count <= 2048, !raw.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              let url = URL(string: raw), url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(), host.contains("."), !host.hasSuffix(".local"),
+              !host.hasSuffix(".localhost"), HarborIPAddress.normalizedLiteral(host) == nil,
+              url.user == nil, url.password == nil, url.fragment == nil,
+              url.port == nil || url.port == 443 else { return nil }
+        return url
+    }
 
     /// v2rayN 7.17.0 stores the selected real-ping URL in guiNConfig.json.
     /// An absent or malformed local configuration uses its own default URL.
@@ -170,16 +194,24 @@ public struct HarborProxyProbeResult: Codable, Sendable, Equatable {
     /// disqualify the same OpenVPN relay when it is tried through an underlay.
     /// Optional for encrypted probe records saved by older app versions.
     public var probeRouteID: String?
+    public var coldStartMilliseconds: Int? = nil
+    public var vpnGateMeasurement: HarborVPNGateMeasurement? = nil
+    public var issue: HarborProxyProbeIssue? = nil
+    public var measurementTarget: String? = nil
+    public var lastSuccessfulAt: Date? = nil
     public var succeeded: Bool { milliseconds != nil }
     public func isUsable(on routeID: String? = nil, now: Date = .now) -> Bool {
-        realTested && succeeded && !isStale(now: now) && (routeID == nil || probeRouteID == routeID)
+        guard realTested, succeeded, !isStale(now: now), routeID == nil || probeRouteID == routeID else { return false }
+        guard let vpnGateMeasurement else { return true }
+        return vpnGateMeasurement.status == .stable || vpnGateMeasurement.status == .intermittent
     }
     /// A single transient failure remains visible and is eligible for retry.
     public var isConfirmedUnavailable: Bool {
-        realTested && !succeeded && !isStale() && (consecutiveRealFailures ?? 1) >= 2
+        realTested && !succeeded && !isStale() && (consecutiveRealFailures ?? 1) >= 2 &&
+            vpnGateMeasurement?.firstResponseMilliseconds == nil && issue?.countsAsNetworkFailure != false
     }
     public var isAwaitingRetry: Bool {
-        realTested && !succeeded && !isConfirmedUnavailable
+        realTested && !isUsable() && !isConfirmedUnavailable
     }
 
     public init(milliseconds: Int?, checkedAt: Date = .now,
@@ -200,7 +232,8 @@ public struct HarborProxyProbeResult: Codable, Sendable, Equatable {
     }
 
     public func shouldRetryFailure(now: Date = .now) -> Bool {
-        guard realTested, !succeeded, let checked = effectiveRealCheckedAt else { return false }
+        guard realTested, !isUsable(now: now), let checked = effectiveRealCheckedAt,
+              issue != .incompatibleConfiguration, issue != .udpUnsupported else { return false }
         let failures = max(1, consecutiveRealFailures ?? 1)
         let index = min(failures - 1, HarborProxyLatencyPolicy.failedRetryIntervals.count - 1)
         return now.timeIntervalSince(checked) >= HarborProxyLatencyPolicy.failedRetryIntervals[index]
@@ -209,7 +242,26 @@ public struct HarborProxyProbeResult: Codable, Sendable, Equatable {
     public func isStale(now: Date = .now) -> Bool {
         guard let checked = effectiveRealCheckedAt else { return true }
         let age = now.timeIntervalSince(checked)
-        return age < 0 || age >= HarborProxyLatencyPolicy.staleRealResultInterval
+        let lifetime: TimeInterval = vpnGateMeasurement != nil || (probeRouteID != nil && coldStartMilliseconds != nil)
+            ? HarborVPNGateProbePolicy.resultLifetime : HarborProxyLatencyPolicy.staleRealResultInterval
+        return age < 0 || age >= lifetime
+    }
+}
+
+public struct HarborProxyDownloadObservation: Codable, Equatable, Sendable {
+    public let mebibytesPerSecond: Double
+    public let checkedAt: Date
+    public let endpointSignature: String
+    public let pathID: String?
+    public let sampleBytes: Int?
+
+    public init(mebibytesPerSecond: Double, checkedAt: Date = .now,
+                endpointSignature: String, pathID: String?, sampleBytes: Int? = nil) {
+        self.mebibytesPerSecond = mebibytesPerSecond
+        self.checkedAt = checkedAt
+        self.endpointSignature = endpointSignature
+        self.pathID = pathID
+        self.sampleBytes = sampleBytes
     }
 }
 
@@ -323,7 +375,7 @@ public enum HarborProxyAutomaticName {
     }
 }
 
-/// Observed through this node's isolated Xray SOCKS outbound, not by querying
+/// Observed through this node's isolated Mihomo outbound, not by querying
 /// the server IP or the user's system-wide proxy. Persist only nonsecret data.
 public struct HarborProxyExitLocation: Codable, Equatable, Sendable {
     public let location: HarborProxyIPLocation

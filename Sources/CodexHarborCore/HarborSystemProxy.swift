@@ -1,10 +1,10 @@
-import CodexHarborCore
+import Darwin
 import Foundation
 import SystemConfiguration
 
 /// Separate from the ChatGPT transport. Never edit a different application's
 /// active proxy settings, even if an old Harbor recovery file is present.
-enum HarborSystemProxy {
+package enum HarborSystemProxy {
     private struct Snapshot: Codable {
         var serviceID: String
         var original: Data
@@ -18,13 +18,14 @@ enum HarborSystemProxy {
         var services: [String: Snapshot]
     }
     enum Failure: LocalizedError {
-        case unavailable, inUse, notOwned, changeFailed
+        case unavailable, inUse, notOwned, changeFailed, busy
         var errorDescription: String? {
             switch self {
             case .unavailable: "未找到当前网络服务"
             case .inUse: "系统代理正被其他程序使用，请先在原程序中清除系统代理"
             case .notOwned: "系统代理已被其他程序更改，不能覆盖，请手动检查网络设置"
             case .changeFailed: "系统代理应用或恢复失败"
+            case .busy: "另一项系统代理操作正在进行"
             }
         }
     }
@@ -33,21 +34,40 @@ enum HarborSystemProxy {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/CodexHarbor/NetworkProxy/system-recovery.json")
     }
-    static var hasBackup: Bool { FileManager.default.fileExists(atPath: backupURL.path) }
+    package static var hasBackup: Bool { FileManager.default.fileExists(atPath: backupURL.path) }
     private static let queue = DispatchQueue(label: "com.codexharbor.proxy.system", qos: .utility)
 
     private static func transaction<Result: Sendable>(
         _ body: @escaping @Sendable () throws -> Result
     ) async throws -> Result {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { continuation.resume(with: Swift.Result { try body() }) }
+            queue.async { continuation.resume(with: Swift.Result { try withJournalLock(body) }) }
         }
     }
 
     /// Recover the actual managed listener port if the app exited before
     /// restoring the previous macOS network settings.
-    static var ownedHTTPPort: Int? {
+    package static var ownedHTTPPort: Int? {
         ownedListenerPort()
+    }
+
+    private static func withJournalLock<Result>(_ body: () throws -> Result) throws -> Result {
+        let root = backupURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        let lockPath = root.appendingPathComponent("system-proxy.lock").path
+        let descriptor = Darwin.open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw Failure.changeFailed }
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1, info.st_mode & 0o077 == 0 else {
+            throw Failure.changeFailed
+        }
+        // The UI and detached agent must read and write the same snapshot
+        // under one lock. SCPreferencesLock separately protects OS settings.
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw Failure.busy }
+        return try body()
     }
 
     private static func decoded(_ data: Data) -> [String: Any]? {
@@ -86,7 +106,7 @@ enum HarborSystemProxy {
 
     /// Use only the primary interface and route, not proxy settings that Harbor
     /// itself writes. A missing route during wake-up is not a network change.
-    static func currentNetworkFingerprintInput() -> String? {
+    package static func currentNetworkFingerprintInput() -> String? {
         let routes = ["IPv4", "IPv6"].compactMap { family -> String? in
             let key = "State:/Network/Global/\(family)" as CFString
             guard let status = SCDynamicStoreCopyValue(nil, key) as? [String: Any],
@@ -108,7 +128,7 @@ enum HarborSystemProxy {
         HarborSystemProxyNetworkSetup.matches(a, b)
     }
 
-    static func isOwned() -> Bool { ownedListenerPort() != nil }
+    package static func isOwned() -> Bool { ownedListenerPort() != nil }
 
     private static func ownedListenerPort() -> Int? {
         guard let snapshots = loadSnapshots(),
@@ -135,7 +155,7 @@ enum HarborSystemProxy {
     /// True only while at least one active proxy entry still points to the
     /// listener recorded by Harbor. A complete takeover by another client is
     /// safe to relinquish and must not strand node switching in recovery mode.
-    static var currentUsesManagedListener: Bool {
+    package static var currentUsesManagedListener: Bool {
         guard let snapshots = loadSnapshots() else { return hasBackup }
         guard let prefs = SCPreferencesCreate(nil, "com.codexharbor.proxy.read" as CFString, nil) else {
             return !snapshots.isEmpty
@@ -151,7 +171,7 @@ enum HarborSystemProxy {
 
     /// A configured inactive service can become active at any moment.
     /// Its reference must be treated like a live listener dependency.
-    static func referencesListener(_ port: Int) -> Bool {
+    package static func referencesListener(_ port: Int) -> Bool {
         // Check every configured service, not only services in our journal.
         // A manual edit or another app may still reference the old listener.
         if usesEffectiveListener(port) { return true }
@@ -165,7 +185,7 @@ enum HarborSystemProxy {
         }
     }
 
-    static func otherServiceReferencesListener(_ port: Int) -> Bool {
+    package static func otherServiceReferencesListener(_ port: Int) -> Bool {
         guard let prefs = SCPreferencesCreate(nil, "com.codexharbor.proxy.references" as CFString, nil),
               let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService]
         else { return true }
@@ -178,7 +198,7 @@ enum HarborSystemProxy {
         }
     }
 
-    static var activeUsesManagedListener: Bool {
+    package static var activeUsesManagedListener: Bool {
         guard let snapshots = loadSnapshots() else { return hasBackup }
         return snapshots.values.flatMap(managedPorts).contains { usesEffectiveListener($0) }
     }
@@ -192,7 +212,7 @@ enum HarborSystemProxy {
         }
     }
 
-    static func activeProxyDescription() -> String {
+    package static func activeProxyDescription() -> String {
         guard let settings = SCDynamicStoreCopyProxies(nil) as? [String: Any] else { return "无法读取系统代理" }
         let labels = [
             ("HTTP","HTTPEnable","HTTPProxy","HTTPPort"),
@@ -283,9 +303,50 @@ enum HarborSystemProxy {
         return true
     }
 
-    static func enable(port: Int, forcedProxyDomains: [String], automaticBypass: [String]) async throws {
+    @discardableResult
+    package static func enable(port: Int, forcedProxyDomains: [String], automaticBypass: [String],
+                               residentRouting: Bool = false) async throws -> [String] {
         try await transaction {
-            try enableBlocking(port: port, forcedProxyDomains: forcedProxyDomains, automaticBypass: automaticBypass)
+            try enableBlocking(port: port, forcedProxyDomains: forcedProxyDomains, automaticBypass: automaticBypass,
+                               residentRouting: residentRouting)
+        }
+    }
+
+    /// Remove old Harbor-managed domain bypasses without editing user exceptions.
+    /// Serialized with takeover and restore, even when run by a different process.
+    package static func reconcileResidentBypass(port: Int, forcedDomains: [String]) async throws -> [String] {
+        try await transaction {
+            guard ownedListenerPort() == port else { return [] }
+            return try enableBlocking(port: port, forcedProxyDomains: forcedDomains, automaticBypass: [],
+                                      residentRouting: true)
+        }
+    }
+
+    package static func activeBypassConflicts(forcedDomains: [String]) -> [String] {
+        let effective = SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+        return HarborSystemProxyNetworkSetup.forcedDomainConflicts(
+            forcedDomains, bypass: effective["ExceptionsList"] as? [String] ?? [])
+    }
+
+    /// Restore only a previously authorised listener on the same service.
+    /// A missing snapshot, a partial transaction or edits by another app
+    /// leave the current OS settings alone.
+    package static func resumeSavedListener(_ port: Int) async throws -> Bool {
+        try await transaction {
+            guard let inspector = SCPreferencesCreate(nil, "com.codexharbor.proxy.read" as CFString, nil),
+                  let (id, active) = currentService(inspector),
+                  let snapshot = loadSnapshots()?[id], snapshot.pending == nil,
+                  let original = decoded(snapshot.original), let managed = decoded(snapshot.managed),
+                  portOf(managed) == port else { return false }
+            let current = SCNetworkProtocolGetConfiguration(active) as? [String: Any] ?? [:]
+            if HarborSystemProxyNetworkSetup.unchangedForWrite(current, managed) {
+                return usesEffectiveListener(port, all: true)
+            }
+            let effective = SCDynamicStoreCopyProxies(nil) as? [String: Any] ?? [:]
+            guard HarborSystemProxyNetworkSetup.unchangedForWrite(current, original),
+                  !hasOther(current), !hasOther(effective) else { return false }
+            try apply(serviceID: id, values: managed, expected: current, requireActive: true)
+            return usesEffectiveListener(port, all: true)
         }
     }
 
@@ -305,11 +366,11 @@ enum HarborSystemProxy {
             ? encoder.encode(snapshots.values.first!)
             : encoder.encode(Journal(services: snapshots))
         guard data.count <= 2 * 1024 * 1024 else { throw Failure.changeFailed }
-        try HarborProbeFiles.replace(data, at: backupURL)
+        try HarborProxyPrivateFile.replace(data, at: backupURL)
     }
 
     private static func enableBlocking(port: Int, forcedProxyDomains: [String],
-                                       automaticBypass: [String]) throws {
+                                       automaticBypass: [String], residentRouting: Bool) throws -> [String] {
         guard (1024...65534).contains(port) else { throw Failure.unavailable }
         guard let inspector = SCPreferencesCreate(nil, "com.codexharbor.proxy.read" as CFString, nil),
               let (id, active) = currentService(inspector) else { throw Failure.unavailable }
@@ -351,11 +412,17 @@ enum HarborSystemProxy {
         updated["SOCKSEnable"] = 1; updated["SOCKSProxy"] = "127.0.0.1"
         updated["SOCKSPort"] = port + 1; updated["ProxyAutoConfigEnable"] = 0
         updated["ProxyAutoDiscoveryEnable"] = 0
-        updated["ExceptionsList"] = HarborSystemProxyNetworkSetup.desiredBypass(
+        let forced = try HarborProxyDomainRules.normalized(forcedProxyDomains)
+        let loopback = ["localhost", "127.0.0.0/8", "::1"]
+        let exceptions = HarborSystemProxyNetworkSetup.desiredBypass(
             original["ExceptionsList"] as? [String] ?? [],
-            automatic: ["localhost", "127.0.0.0/8", "::1"] + automaticBypass,
-            forced: try HarborProxyDomainRules.normalized(forcedProxyDomains)
-        )
+            automatic: residentRouting ? loopback : loopback + automaticBypass,
+            forced: residentRouting ? [] : forced)
+        updated["ExceptionsList"] = exceptions
+        let conflicts = HarborSystemProxyNetworkSetup.forcedDomainConflicts(forced, bypass: exceptions)
+        if previous != nil, equal(inspected, updated), usesEffectiveListener(port, all: true) {
+            return conflicts
+        }
         let desired = try encoded(updated)
         let transition = Snapshot(serviceID: id, original: try encoded(original),
                                   managed: previous?.managed ?? desired, pending: desired,
@@ -395,11 +462,44 @@ enum HarborSystemProxy {
             }
             throw error
         }
+        return conflicts
     }
 
     @discardableResult
-    static func restore() async throws -> Bool {
+    package static func restore() async throws -> Bool {
         try await transaction { try restoreBlocking() }
+    }
+
+    /// Allow unattended restoration only for the listener that is still
+    /// owned by Harbor when the transaction obtains the cross-process lock.
+    @discardableResult
+    package static func restoreFailedListener(_ port: Int) async throws -> Bool {
+        try await transaction {
+            guard ownedListenerPort() == port else { return false }
+            return try restoreBlocking()
+        }
+    }
+
+    /// The system-proxy journal remains usable even when the engine journal
+    /// cannot be read. Release only services whose recorded listeners are dead.
+    @discardableResult
+    package static func restoreDeadManagedListener(_ expectedPort: Int?) async throws -> Bool {
+        try await transaction {
+            guard var snapshots = loadSnapshots() else { throw Failure.notOwned }
+            var restored = false
+            for id in snapshots.keys.sorted() {
+                guard let snapshot = snapshots[id] else { continue }
+                let ports = managedPorts(snapshot)
+                guard !ports.isEmpty, expectedPort.map(ports.contains) ?? true,
+                      ports.allSatisfy({ !HarborLoopbackTCP.isListening($0) &&
+                          !HarborLoopbackTCP.isListening($0 + 1) }) else { continue }
+                try restoreService(snapshot, remaining: snapshots.values.filter { $0.serviceID != id })
+                snapshots.removeValue(forKey: id)
+                try save(snapshots)
+                restored = true
+            }
+            return restored
+        }
     }
 
     private static func portOf(_ values: [String: Any]) -> Int? {

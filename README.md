@@ -30,6 +30,10 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 可用 SHA-256 校验清单核验 v0.1.38 DMG 的完整性。[下载校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/SHA256SUMS)
 
+**v0.1.41 预览版**
+
+网络代理的卡片和列表按地址与端口显示一条节点。活动连接优先显示，其他地址优先展示实测延迟较低的节点。[GitHub 预览版](https://github.com/ylgit1/CodexHarbor/releases/tag/v0.1.41-preview) · [Gitee 预览版](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.41-preview)
+
 **v0.1.40 预览版**
 
 代理切换使用常驻 Mihomo。VPN Gate 重新筛选只更新志愿节点和家宽候选名单，点击测速才测试整个订阅，并按实际延迟排序。预览安装包适用于 Apple 芯片 Mac，要求 macOS 14 或更新版本，使用本机签名且未经 Apple 公证。[GitHub 预览版](https://github.com/ylgit1/CodexHarbor/releases/tag/v0.1.40-preview) · [Gitee 预览版](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.40-preview)

@@ -140,8 +140,9 @@ final class HarborProxyAgentClient {
             guard service.status == .enabled else { throw Failure.approvalRequired }
         } else {
             disconnect()
-            if service.status == .enabled || service.status == .requiresApproval {
-                try await service.unregister()
+            let loginService = SMAppService.agent(plistName: HarborProxyLoginPolicy.plistName)
+            if loginService.status == .enabled || loginService.status == .requiresApproval {
+                try await loginService.unregister()
             }
         }
     }

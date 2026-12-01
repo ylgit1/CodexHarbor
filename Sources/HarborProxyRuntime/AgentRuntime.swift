@@ -998,7 +998,8 @@ package final class HarborProxyAgentRuntime {
         }, engines: Array(journal.engines.values),
             pendingLaunchPorts: (journal.pendingLaunches ?? [:]).mapValues(\.port), operationInProgress: busy,
             verifiesCandidatesBeforeSwitch: true, supportsMihomoResident: true,
-            mihomoResident: residentSnapshot(), supportsMihomoIdleStart: true, supportsProbeTarget: true)
+            mihomoResident: residentSnapshot(), supportsMihomoIdleStart: true, supportsProbeTarget: true,
+            supportsMihomoApplicationPolicy: true)
     }
 
     private func persist() throws {

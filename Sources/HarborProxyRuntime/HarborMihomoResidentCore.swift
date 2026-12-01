@@ -514,9 +514,7 @@ package final class HarborMihomoResidentCore {
         }
         try beforeAuxiliaryLaunch?(aux.id)
         let child = Process()
-        child.executableURL = executable
         child.currentDirectoryURL = auxiliaryDirectory(record, slot: aux.slot)
-        child.arguments = auxiliaryArguments(record, aux)
         if aux.relayRouteID != nil {
             let runtime = auxiliaryDirectory(record, slot: aux.slot).appendingPathComponent("relay-runtime", isDirectory: true)
             try fm.createDirectory(at: runtime, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -531,11 +529,8 @@ package final class HarborMihomoResidentCore {
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice
         do {
-            try child.run()
             auxiliaryProcesses[aux.port] = child
-            guard let identity = HarborProcessIdentity.capture(pid: child.processIdentifier),
-                  identity.matchesExecutable(at: executable) else { throw invalid("辅助进程身份无效") }
-            aux.identity = identity
+            aux.identity = try await launchMihomoProcess(child, arguments: auxiliaryArguments(record, aux))
             record.auxiliary = aux
             try save(record)
             let deadline = ContinuousClock.now + .seconds(5)
@@ -664,24 +659,43 @@ package final class HarborMihomoResidentCore {
         record = restored
     }
 
+    private func launchMihomoProcess(_ child: Process, arguments: [String]) async throws -> HarborProcessIdentity {
+        // Old launchd registrations can still be Background. Give the data plane application
+        // scheduling without re-registering the helper or asking for new approval.
+        child.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy")
+        child.arguments = ["-a", executable.path] + arguments
+        try child.run()
+
+        // taskpolicy execs Mihomo in place. Record the PID only after the executable changes.
+        do {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while child.isRunning, ContinuousClock.now < deadline {
+                try Task.checkCancellation()
+                if let identity = HarborProcessIdentity.capture(pid: child.processIdentifier),
+                   identity.matchesExecutable(at: executable) { return identity }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw invalid("无法确认 Mihomo 进程身份")
+        } catch {
+            _ = await HarborProxyCommand.stop(child)
+            throw error
+        }
+    }
+
     private func launch(_ record: inout Journal, secret: String) async throws {
         guard portsFree(record) else { throw invalid("常驻内核端口已占用") }
         let run = directory(record)
         let child = Process()
-        child.executableURL = executable
         child.currentDirectoryURL = run
-        child.arguments = ["-d", run.path, "-f", run.appendingPathComponent("config.json").path]
         child.environment = ProcessInfo.processInfo.environment.filter {
             !["http_proxy", "https_proxy", "all_proxy", "no_proxy"].contains($0.key.lowercased())
         }
         child.standardInput = FileHandle.nullDevice
         child.standardOutput = FileHandle.nullDevice
         child.standardError = FileHandle.nullDevice
-        try child.run()
         process = child
-        guard let identity = HarborProcessIdentity.capture(pid: child.processIdentifier),
-              identity.matchesExecutable(at: executable) else { throw invalid("常驻内核进程身份无法确认") }
-        record.identity = identity
+        record.identity = try await launchMihomoProcess(child,
+            arguments: ["-d", run.path, "-f", run.appendingPathComponent("config.json").path])
         try save(record)
         let api = try HarborMihomoController(port: record.controllerPort, secret: secret)
         controller = api

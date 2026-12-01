@@ -70,6 +70,7 @@ struct HarborProxyLoginPolicyTests {
         #expect(doc["BundleProgram"] as? String == "Contents/Helpers/HarborProxyAgent")
         #expect(doc["ProgramArguments"] == nil)
         #expect(doc["UserName"] == nil)
+        #expect(doc["ProcessType"] as? String == "Standard")
         #expect(doc["RunAtLoad"] as? Bool == true)
         #expect((doc["KeepAlive"] as? [String: Bool]) == ["SuccessfulExit": false])
         #expect((doc["MachServices"] as? [String: Bool]) == [HarborProxyAgentConstants.label: true])

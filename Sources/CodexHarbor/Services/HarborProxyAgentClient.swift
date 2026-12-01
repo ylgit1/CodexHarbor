@@ -186,7 +186,7 @@ final class HarborProxyAgentClient {
             "MachServices": [HarborProxyAgentConstants.label: true],
             "RunAtLoad": false,
             "KeepAlive": ["PathState": [HarborProxyAgentConstants.activeMarker.path: true]],
-            "ProcessType": "Background", "ThrottleInterval": 10
+            "ProcessType": "Standard", "ThrottleInterval": 10
         ]
         let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
         try HarborProbeFiles.replace(data, at: plistURL)
@@ -340,6 +340,7 @@ final class HarborProxyAgentClient {
     func ensureMihomoAgent(requiringIdleStart: Bool = false) async throws -> HarborProxyAgentSnapshot {
         func supportsRequiredFeatures(_ snapshot: HarborProxyAgentSnapshot) -> Bool {
             snapshot.supportsMihomoResident == true &&
+                snapshot.supportsMihomoApplicationPolicy == true &&
                 (!requiringIdleStart || (snapshot.supportsMihomoIdleStart == true && snapshot.supportsProbeTarget == true))
         }
         let state = try await inspect()

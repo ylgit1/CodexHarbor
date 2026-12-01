@@ -165,13 +165,15 @@ public struct HarborProxyAgentSnapshot: Codable, Sendable {
     public let supportsMihomoResident: Bool?
     public let supportsMihomoIdleStart: Bool?
     public let supportsProbeTarget: Bool?
+    public let supportsMihomoApplicationPolicy: Bool?
     public let mihomoResident: HarborMihomoResidentSnapshot?
     public init(gateways: [HarborProxyAgentGatewaySnapshot], engines: [HarborProxyAgentEngineRecord],
                 pendingLaunchPorts: [UUID: Int] = [:], operationInProgress: Bool = false,
                 verifiesCandidatesBeforeSwitch: Bool? = nil,
                 supportsMihomoResident: Bool? = nil,
                 mihomoResident: HarborMihomoResidentSnapshot? = nil,
-                supportsMihomoIdleStart: Bool? = nil, supportsProbeTarget: Bool? = nil) {
+                supportsMihomoIdleStart: Bool? = nil, supportsProbeTarget: Bool? = nil,
+                supportsMihomoApplicationPolicy: Bool? = nil) {
         self.version = HarborProxyAgentConstants.protocolVersion
         self.gateways = gateways
         self.engines = engines
@@ -181,6 +183,7 @@ public struct HarborProxyAgentSnapshot: Codable, Sendable {
         self.supportsMihomoResident = supportsMihomoResident
         self.supportsMihomoIdleStart = supportsMihomoIdleStart
         self.supportsProbeTarget = supportsProbeTarget
+        self.supportsMihomoApplicationPolicy = supportsMihomoApplicationPolicy
         self.mihomoResident = mihomoResident
     }
 }

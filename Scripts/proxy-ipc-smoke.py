@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Temporary signed launchd/XPC fixture. Never installs the production job."""
+import csv
 import json
 import os
 from pathlib import Path
@@ -140,6 +141,16 @@ def main():
                 assert state["ready"] and state["selectedID"] == "a" and state["httpPort"] == port
                 assert marker.is_file() and listening()
                 core_pid = state["pid"]
+                assert snapshot["supportsMihomoApplicationPolicy"]
+                # The fixture uses the old Background job. Mihomo must open sockets
+                # with normal network scheduling even under that registration.
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    stats = run(["/usr/bin/nettop", "-n", "-m", "tcp", "-p", str(core_pid),
+                                 "-L", "1", "-J", "state,tc_mgt"]).stdout
+                    local_flows = [row[2] for row in csv.reader(stats.splitlines())
+                                   if len(row) >= 3 and row[1] == "Established" and f":{port}<->" in row[0]]
+                assert local_flows and all(not policy.startswith("BG") for policy in local_flows), local_flows
+                print("PASS: Mihomo uses normal socket scheduling under a Background LaunchAgent", flush=True)
                 signature_a = state["selectedEndpointSignature"]
                 revision = state["catalogRevision"]
                 assert len(signature_a) == 64 and revision

@@ -26,7 +26,7 @@ GITHUB_REMOTE = f"https://github.com/{GITHUB_REPOSITORY}.git"
 TOKEN_SERVICE = "com.codexharbor.gitee-release"
 GITEE_ACCOUNT = REPOSITORY.split("/", 1)[0]
 ROOT = Path(__file__).resolve().parent.parent
-TAG_PATTERN = r"v\d+\.\d+\.\d+(?:-preview)?"
+TAG_PATTERN = r"v\d+\.\d+\.\d+"
 
 
 class PublishError(RuntimeError):
@@ -156,7 +156,7 @@ def create_release(tag: str, sha: str, token: str, notes: str, title=None):
         "name": title or f"Codex Harbor {tag}",
         "body": notes,
         "target_commitish": sha,
-        "prerelease": "true" if tag.endswith("-preview") else "false",
+        "prerelease": "false",
     }
     response = api(
         "releases", token=token, method="POST",
@@ -258,8 +258,8 @@ def publish_attachment(release_id, tag, asset, checksum, token):
 
 def publish_attachments(tag, commit, assets, notes, token, title=None):
     release = get_release(tag, token) or create_release(tag, commit, token, notes, title)
-    if release.get("tag_name") != tag or release.get("prerelease") is not tag.endswith("-preview"):
-        raise PublishError("Gitee 发行版的标签或发布类型与目标不符。")
+    if release.get("tag_name") != tag or release.get("prerelease") is not False:
+        raise PublishError("Gitee 发行版须使用对应的正式版本标签。")
     target = release.get("target_commitish") or ""
     if re.fullmatch(r"[0-9a-f]{40}", target) and target != commit:
         raise PublishError("Gitee 发行版对应的源码提交与目标不符。")
@@ -296,17 +296,14 @@ def get_github_source(tag):
 
 def prepare_assets(tag, commit, local_dir, stage):
     release = json.loads(command("gh", "api", f"repos/{GITHUB_REPOSITORY}/releases/tags/{tag}"))
-    preview = tag.endswith("-preview")
     if (release.get("tag_name") != tag or release.get("draft") is not False
-            or release.get("prerelease") is not preview):
-        raise PublishError("GitHub 发行版的标签或发布类型与目标不符。")
+            or release.get("prerelease") is not False):
+        raise PublishError("GitHub 发行版须使用对应的正式版本标签。")
 
-    version_tag = tag.removesuffix("-preview")
-    dmg_pattern = re.escape(f"Codex-Harbor-{version_tag}") + (
-        r"(?:-local|-preview)?-arm64\.dmg" if preview else r"-arm64\.dmg"
-    )
+    notarized_name = f"Codex-Harbor-{tag}-arm64.dmg"
+    local_name = f"Codex-Harbor-{tag}-local-arm64.dmg"
     entries = [entry for entry in release["assets"] if entry.get("state") == "uploaded"]
-    installers = [entry for entry in entries if re.fullmatch(dmg_pattern, entry["name"])]
+    installers = [entry for entry in entries if entry["name"] in (notarized_name, local_name)]
     sums = [entry for entry in entries if entry["name"] == "SHA256SUMS"]
     if len(installers) != 1 or len(sums) != 1:
         raise PublishError("GitHub 发行版须包含一份对应版本的 DMG 和 SHA256SUMS。")
@@ -341,9 +338,9 @@ def prepare_assets(tag, commit, local_dir, stage):
         raise PublishError("DMG 与 GitHub 发行版的 SHA256SUMS 不符。")
 
     verify_args = ["/bin/zsh", str(ROOT / "Scripts/verify-dmg.sh"), str(installer)]
-    if not preview:
+    if installer.name == notarized_name:
         verify_args.extend(("--notarized", "--static-only"))
-    verify_env = dict(os.environ, CODEX_HARBOR_EXPECTED_VERSION=version_tag[1:],
+    verify_env = dict(os.environ, CODEX_HARBOR_EXPECTED_VERSION=tag[1:],
                       CODEX_HARBOR_EXPECTED_COMMIT=commit[:12])
     print("正在核对 DMG 签名、版本和源码提交。", flush=True)
     verification = command(*verify_args, env=verify_env, timeout=180)
@@ -408,7 +405,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--configure", action="store_true", help="Save a Gitee token in macOS Keychain")
-    mode.add_argument("--tag", help="Published vX.Y.Z or vX.Y.Z-preview GitHub Release tag")
+    mode.add_argument("--tag", help="Published vX.Y.Z GitHub Release tag")
     parser.add_argument("--assets-dir", type=Path, help="Directory containing the local release files")
     parser.add_argument("--commit", help="Expected full source commit SHA")
     parser.add_argument("--asset", type=Path, help="Verified installer used by the original entry point")
@@ -422,7 +419,7 @@ def main():
         configure_token()
         return
     if not re.fullmatch(TAG_PATTERN, args.tag):
-        raise PublishError("Expected a version tag like v0.1.42 or v0.1.42-preview.")
+        raise PublishError("请使用 vX.Y.Z 格式的正式版本标签，例如 v0.1.42。")
     if args.commit and not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise PublishError("Expected a full source commit SHA.")
     if args.asset is not None and (not args.commit or not args.sha256
@@ -449,8 +446,6 @@ def main():
     if args.commit and args.commit != commit:
         raise PublishError("GitHub 发布标签与指定的源码提交不符。")
     local_dir = args.assets_dir or ROOT / "dist"
-    if not args.assets_dir and args.tag.endswith("-preview"):
-        local_dir /= "preview-" + args.tag.removesuffix("-preview")
     with tempfile.TemporaryDirectory(prefix="harbor-gitee-release-") as directory:
         stage = Path(directory)
         assets, notes, title = prepare_assets(args.tag, commit, local_dir, stage)

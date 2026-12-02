@@ -443,12 +443,12 @@ Transport Installer 当前同时包含 Apple Silicon（arm64）与 Intel（x86_6
 
 ## GitHub / Gitee 双平台发布
 
-- GitHub 正式发布使用 `.github/workflows/publish-release.yml`。ARM64 包必须用 Developer ID Application 签名，通过代理后台服务的启动和认证自检，并通过 Apple 公证、装订和 Gatekeeper 检查。缺少证书或公证资料会停止发布，不会上传临时签名包。
-- 正式发布需在 GitHub Actions Secrets 中配置 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_NOTARY_APPLE_ID`、`MACOS_NOTARY_TEAM_ID` 和 `MACOS_NOTARY_APP_PASSWORD`。最后一项是公证用的 Apple 专用密码。证书和公证凭据只导入 GitHub 临时运行环境；本机的开发签名不变。
-- Gitee 的发行版统一从本机上传。GitHub 发行版发布后，运行 `python3 Scripts/publish-gitee-release.py --tag v0.1.42-preview`，把标签换成当次版本。正式版使用 `vX.Y.Z`，预览版使用 `vX.Y.Z-preview`。
+- 新版本统一使用 `vX.Y.Z` 标签，在 GitHub 和 Gitee 发布为正式发行版。GitHub 发行版发布后，从本机运行 `python3 Scripts/publish-gitee-release.py --tag v0.1.42`，把标签换成当次版本。
+- GitHub Actions 自动打包使用 `.github/workflows/publish-release.yml`。ARM64 包须用 Developer ID Application 签名，并通过代理助手自检、Apple 公证、装订和 Gatekeeper 检查。自动打包需要配置 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_NOTARY_APPLE_ID`、`MACOS_NOTARY_TEAM_ID` 和 `MACOS_NOTARY_APP_PASSWORD`。
+- 使用本机证书签名的 DMG 时，采用 `Codex-Harbor-vX.Y.Z-local-arm64.dmg` 文件名，并在发行说明中注明签名和公证状态。公开版本标签同样使用 `vX.Y.Z`。
 - 首次使用时创建带 `projects` 权限的私人令牌，再运行 `python3 Scripts/publish-gitee-release.py --configure`，在本机密码框输入并保存到钥匙串。以后会自动读取，缺少令牌时会提示配置。[创建 Gitee 私人令牌](https://gitee.com/profile/personal_access_tokens)
-- 脚本优先使用与 GitHub 发行版校验值一致的本机安装包。正式版默认在 `dist`，预览版默认在 `dist/preview-vX.Y.Z`，其他位置用 `--assets-dir` 指定。所需文件也可从 GitHub 发行版下载到本机校验。
-- 核对 DMG 哈希、签名、版本和源码提交后，脚本会同步 Gitee 标签并上传发行版附件，再核对附件大小、下载地址和校验清单。正式版另有 Apple 公证检查。中断后可用同一条命令重试，已有附件会核对后继续。
+- 脚本优先使用 `dist` 中与 GitHub 发行版校验值一致的本机安装包，其他位置用 `--assets-dir` 指定。所需文件也可从 GitHub 发行版下载到本机校验。
+- 核对 DMG 哈希、签名、版本和源码提交后，脚本会同步 Gitee 标签并上传发行版附件，再核对附件大小、下载地址和校验清单。公证包另有 Apple 公证检查。中断后可用同一条命令重试，已有附件会核对后继续。
 
 ## 下载与安装
 

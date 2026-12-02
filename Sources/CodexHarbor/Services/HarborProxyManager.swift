@@ -448,6 +448,8 @@ final class HarborProxyManager: ObservableObject {
     private var warpRegistrationTask: Task<HarborWARPAccount, Error>?
     private var warpRegistrationID: UUID?
     private var vpnGateDownloadCancellation: HarborLatencyCancellation?
+    private var vpnGateClassificationCancellation: HarborLatencyCancellation?
+    private var vpnGateClassificationTask: Task<Void, Never>?
     private var bootstrapped = false
     private var bootstrapping = false
     private var bootstrapRetryTask: Task<Void, Never>?
@@ -1033,7 +1035,8 @@ final class HarborProxyManager: ObservableObject {
             engineID: gatewayBackend?.primary.id, nodeHash: marker,
             engineType: gatewayBackend?.primary.kind.rawValue ?? (mihomoState == nil ? nil : "mihomo"),
             connectionState: connectionPhase, networkEpoch: connectionCoordinator.networkEpoch,
-            errorCategory: category, failureStage: fields["stage"], durationMilliseconds: elapsed,
+            errorCategory: category, failureStage: event.hasSuffix("_failed") || category != nil ? fields["stage"] : nil,
+            durationMilliseconds: elapsed,
             retryCount: gatewayHealthPolicy.recoveryAttempts, fields: fields))
     }
 
@@ -1314,6 +1317,8 @@ final class HarborProxyManager: ObservableObject {
         warpEndpointCheckedAt = nil
         cancelLatencyTests()
         vpnGateDownloadCancellation?.cancel()
+        vpnGateClassificationCancellation?.cancel()
+        vpnGateClassificationTask?.cancel()
         cancelAllExitGeoWork()
         nodeServerResolvedAt.removeAll()
         scheduleGeoIPRefresh()
@@ -1950,9 +1955,46 @@ final class HarborProxyManager: ObservableObject {
             }
         }
         let targets = [HarborNodeLatencyTester.openVPNVerificationURL, URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!]
-        async let http = gatewayAnyHTTPSProbe(port: port, socks: false, targets: targets, timeout: 5, cancellation: cancellation)
-        async let socks = gatewayAnyHTTPSProbe(port: port + 1, socks: true, targets: targets, timeout: 5, cancellation: cancellation)
-        let (httpOK, socksOK) = await (http, socks)
+        let isOpenVPN = activeNode?.protocolName == "openvpn"
+        var warmed = true
+        if isOpenVPN && !healthy {
+            connectionPhase = .validating
+            status = "VPN Gate 节点已选中 · 隧道握手中"
+            detail = "正在等待 OpenVPN 建立隧道"
+            proxyAudit("vpngate_warmup_started", nodeID: id, note: "stage=handshake")
+            let deadline = ContinuousClock.now + .seconds(32)
+            var attempt = 0
+            warmed = false
+            while ContinuousClock.now < deadline {
+                guard generation == connectionGeneration, epoch == connectionCoordinator.networkEpoch,
+                      activeNodeID == id, !Task.isCancelled, !cancellation.isCancelled,
+                      networkOnline, !shuttingDownConnection else { return }
+                let remaining = ContinuousClock.now.duration(to: deadline).components
+                let seconds = min(12, max(1, Int(remaining.seconds)))
+                attempt += 1
+                warmed = await gatewayAnyHTTPSProbe(port: port, socks: false, targets: targets,
+                    timeout: seconds, cancellation: cancellation)
+                guard generation == connectionGeneration, epoch == connectionCoordinator.networkEpoch,
+                      activeNodeID == id, !Task.isCancelled, !cancellation.isCancelled else { return }
+                proxyAudit("vpngate_warmup_attempt", nodeID: id,
+                           note: "stage=handshake attempt=\(attempt) passed=\(warmed)")
+                if warmed { break }
+                if ContinuousClock.now >= deadline { break }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            proxyAudit(warmed ? "vpngate_warmup_passed" : "vpngate_warmup_failed",
+                       nodeID: id, note: "stage=handshake attempt=\(attempt)")
+        }
+        guard generation == connectionGeneration, epoch == connectionCoordinator.networkEpoch,
+              !Task.isCancelled, !cancellation.isCancelled, activeNodeID == id else { return }
+        var httpOK = false
+        var socksOK = false
+        if warmed {
+            let timeout = isOpenVPN ? 12 : 5
+            async let http = gatewayAnyHTTPSProbe(port: port, socks: false, targets: targets, timeout: timeout, cancellation: cancellation)
+            async let socks = gatewayAnyHTTPSProbe(port: port + 1, socks: true, targets: targets, timeout: timeout, cancellation: cancellation)
+            (httpOK, socksOK) = await (http, socks)
+        }
         let importedWARP = activeNode.map { HarborWARPWireGuardProfile.isImportedNode($0) || HarborIndependentWARP.isBuiltIn($0) } == true
         let warpReport = importedWARP && httpOK && socksOK && !Task.isCancelled && !cancellation.isCancelled
             ? await HarborWARPConnectivity.check(httpPort: port) : nil
@@ -1983,11 +2025,16 @@ final class HarborProxyManager: ObservableObject {
             status = "已连接"
             detail = importedWARP ? "WARP WireGuard 已验证 · HTTP \(port) / SOCKS5 \(port + 1)"
                 : "Mihomo 常驻 · HTTP \(port) / SOCKS5 \(port + 1)"
+            proxyAudit("resident_health_passed", nodeID: id, note: "stage=data_plane passed=true")
             scheduleActiveExitClassification()
         } else {
             connectionPhase = .degraded
-            status = "节点已选中 · 连通性未通过"
-            detail = residentConnectivitySummary ?? "尚未确认代理出网"
+            status = isOpenVPN && !warmed ? "VPN Gate 隧道未连通" : "节点已选中 · 连通性未通过"
+            detail = isOpenVPN && !warmed ? "OpenVPN 预热窗口内未收到有效代理响应；请查看诊断日志"
+                : residentConnectivitySummary ?? "尚未确认代理出网"
+            proxyAudit("resident_health_failed", nodeID: id,
+                       note: "stage=\(warmed ? "data_plane" : "handshake") passed=false code=\(httpOK ? 1 : 0)\(socksOK ? 1 : 0)",
+                       category: .httpsUnreachable)
         }
     }
 
@@ -2054,7 +2101,7 @@ final class HarborProxyManager: ObservableObject {
         healthy = false
         checkingConnectivity = false
         status = "已关闭"
-        HarborProxyAgentClient.shared.disconnect()
+        if !quittingApplication { HarborProxyAgentClient.shared.disconnect() }
         return true
     }
 
@@ -2780,6 +2827,9 @@ final class HarborProxyManager: ObservableObject {
                 rememberVPNGateFeed(incoming.vpnGateReceipt, for: id)
                 persist()
                 detail = "VPN Gate 名单未变化，已保留 \(incoming.nodes.count) 个节点"
+                if let path = vpnGatePath ?? preferredVPNGatePath {
+                    scheduleVPNGateEntryClassification(subscriptionID: id, path: path)
+                }
                 return true
             }
             let update = try applySubscriptionNodes(incoming.nodes, id: id)
@@ -2796,6 +2846,10 @@ final class HarborProxyManager: ObservableObject {
                 + update.duplicateSummary + incoming.rejectedSummary +
                 (update.retainedActive ? "；原连接仍在运行，请手动选择最新节点" : "")
             enqueueSubscriptionLatency(update.probeIDs)
+            if HarborProxyCommunitySource.matching(subscription.url) == .vpnGate,
+               let path = vpnGatePath ?? preferredVPNGatePath {
+                scheduleVPNGateEntryClassification(subscriptionID: id, path: path)
+            }
             await synchronizeAfterSubscriptionRefresh()
             return true
         } catch {
@@ -3159,6 +3213,39 @@ final class HarborProxyManager: ObservableObject {
         guard !candidates.isEmpty else { throw HarborProxyError.invalid("VPN Gate 名单没有可识别的节点") }
         proxyAudit("vpngate_catalog", note: "route=\(path.base == nil ? "direct" : "current") candidates=\(candidates.count)")
         return .init(nodes: candidates, rejected: 0, usage: nil, vpnGateReceipt: receipt)
+    }
+
+    /// Classify a bounded batch after publishing the feed. Never delay a
+    /// manual selector change or treat unknown publisher IPs as residential.
+    private func scheduleVPNGateEntryClassification(subscriptionID: String, path: VPNGatePath) {
+        guard networkOnline, !shuttingDownConnection, vpnGateClassificationTask == nil,
+              preferredVPNGatePath?.id == path.id else { return }
+        let candidates = nodes.filter { $0.subscriptionID == subscriptionID && $0.protocolName == "openvpn" }
+        let cached = nodeNetworkEvidence.filter { $0.value.isFresh() }
+        guard !HarborVPNGate.unclassifiedVolunteerIPs(in: candidates, cached: Set(cached.keys), limit: 48).isEmpty else { return }
+        let epoch = connectionCoordinator.networkEpoch
+        let cancellation = HarborLatencyCancellation()
+        vpnGateClassificationCancellation = cancellation
+        vpnGateClassificationTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                self.vpnGateClassificationCancellation = nil
+                self.vpnGateClassificationTask = nil
+            }
+            let updates = try? await self.withVPNGateHTTPPort(using: path, cancellation: cancellation) { port in
+                await HarborVPNGateNetworkClassifier.classify(candidates, cached: cached,
+                    proxyPort: port, cancellation: cancellation, networkEpoch: epoch, probeRouteID: path.id)
+            }
+            guard !Task.isCancelled, !cancellation.isCancelled, !self.shuttingDownConnection,
+                  self.connectionCoordinator.networkEpoch == epoch,
+                  self.preferredVPNGatePath?.id == path.id, let updates else { return }
+            let retained = Set(self.nodes.lazy.filter { $0.subscriptionID == subscriptionID }.map(\.host))
+            for (ip, evidence) in updates where retained.contains(ip) {
+                self.nodeNetworkEvidence[ip] = evidence
+            }
+            self.proxyAudit("vpngate_entry_classified", note: "classified=\(updates.count)")
+            self.persist()
+        }
     }
 
     private func withVPNGateHTTPPort<Value>(
@@ -4228,7 +4315,7 @@ final class HarborProxyManager: ObservableObject {
                         break
                     }
                     await runLatencyPass(group, limit: relayParallelism, cancellation: cancellation) { node in
-                        await batch.measure(node, timeoutMilliseconds: relayTimeout)
+                        await batch.measure(node, timeoutMilliseconds: relayTimeout, verifyRelayDownload: false)
                     } finish: { node, report in
                         save(node, report, routeID: path.id)
                     }
@@ -4742,7 +4829,7 @@ final class HarborProxyManager: ObservableObject {
         geoRefreshTask?.cancel()
         let released = await stop()
         if released {
-            HarborProxyAgentClient.shared.disconnect()
+            await HarborProxyAgentClient.shared.quitIdleHelper()
         } else {
             quittingApplication = false
             scheduleSubscriptionRefresh()
@@ -4773,12 +4860,14 @@ final class HarborProxyManager: ObservableObject {
         activeHealthCancellation?.cancel()
         activationPreflightCancellation?.cancel()
         vpnGateDownloadCancellation?.cancel()
+        vpnGateClassificationCancellation?.cancel()
+        vpnGateClassificationTask?.cancel()
         warpRegistrationTask?.cancel()
         cancelActiveExitClassification()
         cancelLatencyTests()
         cancelAllExitGeoWork()
         let shutdownDeadline = ContinuousClock.now + .seconds(35)
-        while bootstrapping || activationInProgress || connectionTransition || latencyTesting || exitGeoCleaningUp || vpnGateDownloadCancellation != nil {
+        while bootstrapping || activationInProgress || connectionTransition || latencyTesting || exitGeoCleaningUp || vpnGateDownloadCancellation != nil || vpnGateClassificationCancellation != nil {
             guard ContinuousClock.now < shutdownDeadline else {
                 detail = "后台操作尚未结束，当前代理已保留，请稍后重试"
                 return false

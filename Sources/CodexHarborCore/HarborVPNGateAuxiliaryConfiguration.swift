@@ -70,8 +70,9 @@ package enum HarborVPNGateAuxiliaryConfiguration {
         }
         let legacy = try HarborMihomoConfig.make(node: node, httpPort: port,
             warpProfile: warp, nativeUnderlay: native)
-        guard let config = try JSONSerialization.jsonObject(with: legacy) as? [String: Any]
+        guard var config = try JSONSerialization.jsonObject(with: legacy) as? [String: Any]
         else { throw invalid() }
+        config["log-level"] = "info"
         return try authenticated(config, node: node, port: port, blocked: blocked)
     }
 

@@ -14,8 +14,21 @@ lock_pid_file="$lock_dir/pid"
 
 mode="${1:-fast}"
 install_app=true
+signing_transition=false
 if [[ "${2:-}" == "--no-install" ]]; then
   install_app=false
+elif [[ $# -ge 2 ]]; then
+  echo "用法：$0 [fast|full|package-only] [--no-install [--prepare-signing-transition]]" >&2
+  exit 2
+fi
+if [[ $# -ge 3 ]]; then
+  if [[ $# == 3 && "$3" == "--prepare-signing-transition" && "$install_app" == false &&
+        -n "${CODEX_HARBOR_SIGNING_PROFILE:-}" && "${CODEX_HARBOR_SIGN_IDENTITY:-auto}" == auto ]]; then
+    signing_transition=true
+  else
+    echo "换签包只允许离线准备，须通过 CODEX_HARBOR_SIGNING_PROFILE 明确指定新签名配置。" >&2
+    exit 2
+  fi
 fi
 if [[ "${CODEX_HARBOR_REQUIRE_DEVELOPER_ID:-0}" == 1 &&
       "${CODEX_HARBOR_SIGN_IDENTITY:-}" != "Developer ID Application:"* ]]; then
@@ -69,6 +82,27 @@ release_build_lock() {
 acquire_build_lock
 trap release_build_lock EXIT
 
+app_signing_fingerprint() (
+  local directory certificate
+  directory="$(/usr/bin/mktemp -d /tmp/harbor-signing-fingerprint.XXXXXXXX)"
+  trap 'for certificate in "$directory"/leaf*(N); do /bin/rm -- "$certificate"; done; /bin/rmdir "$directory"' EXIT
+  /usr/bin/codesign --display --extract-certificates="$directory/leaf" "$1" 2>/dev/null || return 1
+  if [[ -s "$directory/leaf0" ]]; then
+    /usr/bin/shasum -a 1 "$directory/leaf0" | /usr/bin/awk '{ print toupper($1) }'
+  fi
+)
+
+installed_signer=""
+# A release-only CI build uses its explicit Developer ID independently of any
+# locally installed developer copy. Local packages and installs keep continuity.
+if [[ "$signing_transition" == false && -d "$installed_app_path" &&
+      ( "$install_app" == true || "${CODEX_HARBOR_REQUIRE_DEVELOPER_ID:-0}" != 1 ) ]]; then
+  installed_signer="$(app_signing_fingerprint "$installed_app_path")" || {
+    echo "无法读取已安装应用的签名，已停止打包。请先确认当前安装完整。" >&2
+    exit 6
+  }
+fi
+
 # Sign with the same certificate on every build so the Agent retains its
 # designated requirement (DR) across binary updates. Stable identifiers alone
 # do NOT make ad-hoc signatures persistent in macOS TCC.
@@ -88,8 +122,8 @@ if [[ -n "${CODEX_HARBOR_SIGN_KEYCHAIN:-}" ]]; then
   sign_keychain_lookup_args=("$CODEX_HARBOR_SIGN_KEYCHAIN")
 fi
 local_signing_profile="${CODEX_HARBOR_SIGNING_PROFILE:-$HOME/Library/Application Support/CodexHarbor/CodeSigning/profile.json}"
-# Once configured, pin the exact certificate instead of silently selecting a
-# different identity or returning to ad-hoc signing after a keychain failure.
+# Match a saved local signing profile to the installed certificate before
+# unlocking any signing keychain. Never change the user's selected profile.
 if [[ "$sign_identity" == "auto" ]] && {
   [[ -n "${CODEX_HARBOR_SIGNING_PROFILE:-}" ]] ||
   [[ -d "${local_signing_profile:h}" ]];
@@ -98,49 +132,71 @@ if [[ "$sign_identity" == "auto" ]] && {
     echo "固定签名配置缺失，已停止打包；不会改用临时签名。" >&2
     exit 6
   fi
-  /usr/bin/swift -suppress-warnings "$project_root/Scripts/unlock-local-signing.swift" "$local_signing_profile"
-  sign_identity="$(/usr/bin/plutil -extract identity raw -o - "$local_signing_profile")"
-  signing_keychain="$(/usr/bin/plutil -extract keychainPath raw -o - "$local_signing_profile")"
-  sign_keychain_args=(--keychain "$signing_keychain")
-  sign_keychain_lookup_args=("$signing_keychain")
-  echo "==> 已固定本机长期签名证书，不使用临时签名"
-fi
-if [[ "$sign_identity" == "auto" ]]; then
-  available_identities="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null || true)"
-  # If the installed Agent has a certificate, keep using that exact identity;
-  # changing from Apple Development to Developer ID would itself reset TCC.
-  installed_agent="$installed_app_path/Contents/Helpers/HarborChatGPTAgent"
-  if [[ -x "$installed_agent" ]]; then
-    prior_signer="$(/usr/bin/codesign -dv --verbose=4 "$installed_agent" 2>&1 |
-      /usr/bin/awk -F= '/^Authority=(Apple Development: |Developer ID Application: |Codex Harbor Local Code Signing)/ { if (name == "") name = $2 } END { print name }')"
-    if [[ -n "$prior_signer" ]]; then
-      if [[ "$available_identities" != *"$prior_signer"* ]]; then
-        echo "已安装应用的固定签名证书不可用，已停止打包；不会更换签名身份。" >&2
-        exit 6
+  profile_identity="$(/usr/bin/plutil -extract identity raw -o - "$local_signing_profile")"
+  if [[ -n "$installed_signer" && "$installed_signer" != "${profile_identity:u}" &&
+        -z "${CODEX_HARBOR_SIGNING_PROFILE:-}" ]]; then
+    local_signing_profile=""
+    for saved_profile in "$HOME/Library/Application Support/CodexHarbor/CodeSigning"/generation-*/profile.json(N); do
+      saved_identity="$(/usr/bin/plutil -extract identity raw -o - "$saved_profile" 2>/dev/null)" || continue
+      if [[ "${saved_identity:u}" == "$installed_signer" ]]; then
+        local_signing_profile="$saved_profile"
+        profile_identity="$saved_identity"
+        break
       fi
-      sign_identity="$prior_signer"
-      echo "==> 沿用已安装 Agent 的签名证书，避免升级时更换身份"
+    done
+  fi
+  if [[ -n "$local_signing_profile" ]]; then
+    if [[ -n "$installed_signer" && "${profile_identity:u}" != "$installed_signer" ]]; then
+      echo "指定的签名配置与已安装版本不同。请选用原证书，打包已停止。" >&2
+      exit 6
     fi
+    /usr/bin/swift -suppress-warnings "$project_root/Scripts/unlock-local-signing.swift" "$local_signing_profile"
+    sign_identity="$profile_identity"
+    signing_keychain="$(/usr/bin/plutil -extract keychainPath raw -o - "$local_signing_profile")"
+    sign_keychain_args=(--keychain "$signing_keychain")
+    sign_keychain_lookup_args=("$signing_keychain")
   fi
-  if [[ "$sign_identity" == "auto" ]]; then
-    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' '/"Apple Development: / { if (name == "") name = $2 } END { print name }')"
-  fi
+fi
+if [[ "$sign_identity" == "auto" && -n "$installed_signer" ]]; then
+  sign_identity="$installed_signer"
+fi
+available_identities="$(/usr/bin/security find-identity -v -p codesigning "${sign_keychain_lookup_args[@]}" 2>/dev/null)"
+if [[ "$sign_identity" == "auto" ]]; then
+  sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Apple Development: / { print $2; exit }')"
   if [[ -z "$sign_identity" ]]; then
-    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' '/"Developer ID Application: / { print $2; exit }')"
+    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Developer ID Application: / { print $2; exit }')"
   fi
   # Free local-only alternative: a persistent self-signed Code Signing
   # identity created once with Keychain Access Certificate Assistant.
   if [[ -z "$sign_identity" ]]; then
-    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' '/"Codex Harbor Local Code Signing"/ { if (name == "") name = $2 } END { print name }')"
+    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Codex Harbor Local Code Signing/ { print $2; exit }')"
   fi
   if [[ -z "$sign_identity" ]]; then sign_identity="-"; fi
 fi
+sign_authority=""
 if [[ "$sign_identity" != "-" ]]; then
-  if [[ "$(/usr/bin/security find-identity -v -p codesigning "${sign_keychain_lookup_args[@]}")" != *"$sign_identity"* ]]; then
-    echo "未找到有效的签名证书：$sign_identity" >&2
+  signer="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' -v selected="$sign_identity" '
+    NF >= 3 {
+      split($1, fields, " ")
+      if ($2 == selected || toupper(fields[2]) == toupper(selected)) {
+        result = fields[2] "\t" $2
+        count++
+      }
+    }
+    END { if (count == 1) print result; else exit 1 }
+  ')" || {
+    echo "无法唯一匹配指定的签名证书。请使用有效证书的完整名称或指纹。" >&2
     exit 6
-  fi
-  echo "==> 稳定代码签名身份：$sign_identity"
+  }
+  sign_identity="${signer%%$'\t'*}"
+  sign_authority="${signer#*$'\t'}"
+fi
+if [[ -n "$installed_signer" && "$sign_identity" != "$installed_signer" ]]; then
+  echo "签名证书指纹与已安装版本不同，生成的包不能作为原位升级使用。请重新选择原证书。" >&2
+  exit 6
+fi
+if [[ "$sign_identity" != "-" ]]; then
+  echo "==> 稳定代码签名身份：$sign_authority"
 else
   if [[ "$install_app" == true ]]; then
     echo "独立代理服务需要持久签名身份；拒绝安装无法建立认证 XPC 的版本。" >&2
@@ -175,7 +231,7 @@ case "$mode" in
     echo "==> 跳过编译，直接打包现有 Release 产物"
     ;;
   *)
-    echo "用法：$0 [fast|full|package-only] [--no-install]" >&2
+    echo "用法：$0 [fast|full|package-only] [--no-install [--prepare-signing-transition]]" >&2
     exit 2
     ;;
 esac
@@ -265,7 +321,7 @@ chmod 755 "$staging_app_path/Contents/MacOS/CodexHarbor" "$staging_app_path/Cont
 # Sign nested executables first, then the enclosing app. Avoid --deep when
 # signing: it can re-sign nested code with an unexpected identity.
 sign_options=()
-if [[ "$sign_identity" == "Developer ID Application:"* ]]; then
+if [[ "$sign_authority" == "Developer ID Application:"* ]]; then
   sign_options=(--options runtime --timestamp)
 fi
 codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.mihomo" "$mihomo_destination/mihomo"
@@ -289,6 +345,10 @@ if [[ "$install_app" != true ]]; then
 fi
 
 echo "==> 安装到 /Applications"
+if [[ -d "$installed_app_path" && "$(app_signing_fingerprint "$installed_app_path")" != "$installed_signer" ]]; then
+  echo "编译期间已安装版本的签名发生变化，已停止替换。" >&2
+  exit 6
+fi
 source "$project_root/Scripts/proxy-deployment-guard.sh"
 proxy_unload_quiescent_agent || exit 6
 if [[ -e "$installed_backup_path" ]]; then

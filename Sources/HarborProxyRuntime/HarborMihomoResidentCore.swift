@@ -91,6 +91,7 @@ package final class HarborMihomoResidentCore {
     private var journal: Journal?
     private var process: Process?
     private var auxiliaryProcesses: [Int: Process] = [:]
+    private var auxiliaryDiagnostics: [Int: HarborAuxiliaryLogCapture] = [:]
     private var controller: HarborMihomoController?
     private var selections: HarborMihomoSelectionQueue?
     private var mutating = false
@@ -526,11 +527,15 @@ package final class HarborMihomoResidentCore {
         environment.removeValue(forKey: "XRAY_LOCATION_ASSET")
         child.environment = environment
         child.standardInput = FileHandle.nullDevice
-        child.standardOutput = FileHandle.nullDevice
-        child.standardError = FileHandle.nullDevice
+        let diagnostics = HarborAuxiliaryLogCapture(destination: root.appendingPathComponent("vpngate-engine-diagnostics.log"),
+            nodeID: aux.id, port: aux.port)
+        child.standardOutput = diagnostics.pipe
+        child.standardError = diagnostics.pipe
         do {
             auxiliaryProcesses[aux.port] = child
+            auxiliaryDiagnostics[aux.port] = diagnostics
             aux.identity = try await launchMihomoProcess(child, arguments: auxiliaryArguments(record, aux))
+            diagnostics.closeWriter()
             record.auxiliary = aux
             try save(record)
             let deadline = ContinuousClock.now + .seconds(5)
@@ -543,6 +548,7 @@ package final class HarborMihomoResidentCore {
         } catch {
             if await HarborProxyCommand.stop(child) {
                 auxiliaryProcesses.removeValue(forKey: aux.port)
+                auxiliaryDiagnostics.removeValue(forKey: aux.port)
             }
             throw error
         }
@@ -582,6 +588,7 @@ package final class HarborMihomoResidentCore {
         }
         if auxiliaryProcesses[aux.port]?.processIdentifier != aux.identity?.pid {
             auxiliaryProcesses.removeValue(forKey: aux.port)
+            auxiliaryDiagnostics.removeValue(forKey: aux.port)
         }
     }
 
@@ -605,6 +612,7 @@ package final class HarborMihomoResidentCore {
         }
         guard !HarborLoopbackTCP.isListening(aux.port) else { throw invalid("辅助端口尚未释放") }
         auxiliaryProcesses.removeValue(forKey: aux.port)
+        auxiliaryDiagnostics.removeValue(forKey: aux.port)
     }
 
     private func removeAuxiliaryFiles(_ record: Journal) {

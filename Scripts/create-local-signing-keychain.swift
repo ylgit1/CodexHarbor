@@ -9,7 +9,9 @@ func fail(_ stage: String, _ status: OSStatus = -1) -> Never {
     FileHandle.standardError.write(Data(("Signing generation: " + stage + " (" + String(status) + ")\n").utf8))
     exit(1)
 }
-guard CommandLine.arguments.count == 2 else { fail("missing generation directory") }
+let arguments = CommandLine.arguments
+let promptPassword = arguments.count == 3 && arguments[2] == "--prompt-password"
+guard arguments.count == 2 || promptPassword else { fail("missing generation directory") }
 let root = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/CodexHarbor/CodeSigning")
 let generation = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
@@ -35,14 +37,20 @@ func privateData(_ name: String) throws -> Data {
 do {
     let keychainURL = generation.appendingPathComponent("signing.keychain-db")
     guard !FileManager.default.fileExists(atPath: keychainURL.path) else { fail("keychain already exists") }
-    guard let password = String(data: try privateData("keychain.password"), encoding: .utf8),
+    let password = promptPassword ? nil : String(data: try privateData("keychain.password"), encoding: .utf8)
+    guard promptPassword || password?.isEmpty == false,
           let importPassword = String(data: try privateData("import.password"), encoding: .utf8),
-          !password.isEmpty, !importPassword.isEmpty else { fail("invalid private input") }
+          !importPassword.isEmpty else { fail("invalid private input") }
     let p12 = try privateData("identity.p12")
-    SecKeychainSetUserInteractionAllowed(false)
+    SecKeychainSetUserInteractionAllowed(promptPassword)
     var keychain: SecKeychain?
-    let created = password.withCString {
-        SecKeychainCreate(keychainURL.path, UInt32(password.utf8.count), $0, false, nil, &keychain)
+    let created: OSStatus
+    if let password {
+        created = password.withCString {
+            SecKeychainCreate(keychainURL.path, UInt32(password.utf8.count), $0, false, nil, &keychain)
+        }
+    } else {
+        created = SecKeychainCreate(keychainURL.path, 0, nil, true, nil, &keychain)
     }
     guard created == errSecSuccess, let keychain else { fail("create keychain", created) }
     var trustedApp: SecTrustedApplication?
@@ -63,15 +71,17 @@ do {
     // Prove that the exact persisted password can reopen this keychain after
     // it has been locked. Do not activate a generation that only works while
     // its creation session happens to leave the keychain unlocked.
-    let lockStatus = SecKeychainLock(keychain)
-    guard lockStatus == errSecSuccess else { fail("lock keychain for persistence check", lockStatus) }
-    var reopened: SecKeychain?
-    let openStatus = SecKeychainOpen(keychainURL.path, &reopened)
-    guard openStatus == errSecSuccess, let reopened else { fail("reopen keychain", openStatus) }
-    let unlockStatus = password.withCString {
-        SecKeychainUnlock(reopened, UInt32(password.utf8.count), $0, true)
+    if let password {
+        let lockStatus = SecKeychainLock(keychain)
+        guard lockStatus == errSecSuccess else { fail("lock keychain for persistence check", lockStatus) }
+        var reopened: SecKeychain?
+        let openStatus = SecKeychainOpen(keychainURL.path, &reopened)
+        guard openStatus == errSecSuccess, let reopened else { fail("reopen keychain", openStatus) }
+        let unlockStatus = password.withCString {
+            SecKeychainUnlock(reopened, UInt32(password.utf8.count), $0, true)
+        }
+        guard unlockStatus == errSecSuccess else { fail("stored password persistence check", unlockStatus) }
     }
-    guard unlockStatus == errSecSuccess else { fail("stored password persistence check", unlockStatus) }
 
     var search: CFArray?
     let listed = SecKeychainCopySearchList(&search)

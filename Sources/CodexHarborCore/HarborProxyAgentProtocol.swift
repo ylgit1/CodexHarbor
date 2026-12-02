@@ -213,6 +213,7 @@ public struct HarborDetachedFallbackGrant: Codable, Sendable {
 public enum HarborProxyAgentCommand: Codable, Sendable {
     case inspect
     case heartbeat
+    case quitWhenIdle
     case grantDetachedFallback(HarborDetachedFallbackGrant?)
     case openGateway(port: Int)
     case startEngine(id: UUID, kind: HarborProxyAgentEngineKind, port: Int, configuration: Data, dependencies: Set<UUID>)

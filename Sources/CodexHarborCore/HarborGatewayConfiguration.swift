@@ -4,7 +4,7 @@ import Foundation
 /// disabling legitimate local-network access on other ports.
 public enum HarborGatewayConfiguration {
     public static let verificationHosts = [
-        "www.gstatic.com", "www.google.com", "example.com",
+        "www.gstatic.com", "www.google.com", "example.com", "www.cloudflare.com", "speed.cloudflare.com",
         "checkip.amazonaws.com", "api.ipify.org", "ip-info.com", "ipwho.is"
     ]
 

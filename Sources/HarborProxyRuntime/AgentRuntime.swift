@@ -89,6 +89,7 @@ package final class HarborProxyAgentRuntime {
     private var startupError: String?
     private var restartSuppressed = false
     private var idleSince: Date?
+    private var quitWhenDisconnected = false
     private lazy var mihomoResident = HarborMihomoResidentCore(executable: executable(.mihomo), root: root)
     private var mihomoRecoveryError: String?
     private var repairingDeadSystemProxy = false
@@ -208,8 +209,17 @@ package final class HarborProxyAgentRuntime {
     func clientDisconnected(_ id: UUID) {
         controllerLease.disconnect(id)
         if catalogTransfer?.owner == id { catalogTransfer = nil }
+        if quitWhenDisconnected, !hasLiveController, canQuitWhenIdle { exit(EXIT_SUCCESS) }
     }
     private var hasLiveController: Bool { controllerLease.liveCount() > 0 }
+
+    private var canQuitWhenIdle: Bool {
+        !starting && !busy && !repairingDeadSystemProxy && startupError == nil &&
+            legacyRuntimeEmpty && children.isEmpty && catalogTransfer == nil &&
+            !mihomoResident.hasState && !mihomoResident.operationInProgress &&
+            HarborProxyLoginPolicy.isQuiescent(root: root) &&
+            (isolatedVerification != nil || !HarborSystemProxy.currentUsesManagedListener)
+    }
 
     private func networkChanged(_ online: Bool, fingerprint: String) {
         let route = currentDefaultRouteFingerprint()
@@ -256,6 +266,14 @@ package final class HarborProxyAgentRuntime {
         }
         guard startupError == nil else { return .init(errorCode: startupError) }
         if catalogTransfer?.expired() == true { catalogTransfer = nil }
+        if case .quitWhenIdle = request.command {
+            guard sessionID != nil else { return .init(errorCode: "INVALID_REQUEST") }
+            guard canQuitWhenIdle else { return .init(errorCode: "AGENT_STILL_IN_USE") }
+            // Acknowledge first. The client closes the authenticated channel
+            // after receiving the reply, and we recheck ownership before exit.
+            quitWhenDisconnected = true
+            return .init()
+        }
         switch request.command {
         case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
             guard let sessionID else { return .init(errorCode: "INVALID_REQUEST") }
@@ -285,7 +303,7 @@ package final class HarborProxyAgentRuntime {
         defer { busy = false }
         do {
             switch request.command {
-            case .inspect, .heartbeat: break
+            case .inspect, .heartbeat, .quitWhenIdle: break
             case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
                 throw Failure.invalidRecord
             case .startMihomoResident, .selectMihomoResident, .selectMihomoCompatibility, .updateMihomoResident,

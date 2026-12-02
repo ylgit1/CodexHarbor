@@ -25,7 +25,8 @@ struct VPNGateLiveProbe {
     @MainActor
     private static func run() async throws -> Bool {
         let args = CommandLine.arguments
-        guard args.count == 10, let limit = Int(args[6]), limit >= 0 else { return false }
+        guard args.count == 11, let limit = Int(args[6]), limit >= 0 else { return false }
+        let verifyRelayDownload = args[10] != "latency-only"
         let root = URL(fileURLWithPath: args[1], isDirectory: true)
         let binary = root.appendingPathComponent("mihomo")
         try FileManager.default.copyItem(at: URL(fileURLWithPath: args[2]), to: binary)
@@ -92,7 +93,10 @@ struct VPNGateLiveProbe {
                     var queue = HarborProxyLatencyQueue(count: wave.count, limit: parallelism)
                     func submit(_ index: Int) {
                         let node = wave[index]
-                        group.addTask { (node, await batch.measure(node, timeoutMilliseconds: limits.vpnGateTimeout * 1_000)) }
+                        group.addTask {
+                            (node, await batch.measure(node, timeoutMilliseconds: limits.vpnGateTimeout * 1_000,
+                                                       verifyRelayDownload: verifyRelayDownload))
+                        }
                     }
                     for index in queue.initialIndices() { submit(index) }
                     while let (node, report) = await group.next(), !cancellation.isCancelled {
@@ -101,8 +105,13 @@ struct VPNGateLiveProbe {
                         let first = sample?.firstResponseMilliseconds.map(String.init) ?? "-"
                         let warm = sample?.successfulSamples.map(String.init).joined(separator: ",") ?? "-"
                         let issue = report.issue?.rawValue ?? (report.performed ? "-" : "skipped")
-                        log("\(route.name) \(node.path) \(node.network) first=\(first) warm=[\(warm)] attempts=\(sample?.warmRequestCount ?? 0) reused=\(sample?.reusedTunnel == true) issue=\(issue)")
-                        if let delay = report.milliseconds { passed.append((node, delay)) }
+                        let download = sample?.downloadCheck?.bytesPerSecond.map(String.init) ?? "-"
+                        let screening = sample.map { String(describing: $0.status) } ?? "-"
+                        log("\(route.name) \(node.path) \(node.network) first=\(first) warm=[\(warm)] attempts=\(sample?.warmRequestCount ?? 0) reused=\(sample?.reusedTunnel == true) download_Bps=\(download) screening=\(screening) issue=\(issue)")
+                        if let delay = report.milliseconds, let sample,
+                           sample.status == .stable || sample.status == .intermittent {
+                            passed.append((node, delay))
+                        }
                         if let next = queue.nextIndex() { submit(next) }
                     }
                 }
@@ -140,7 +149,7 @@ struct VPNGateLiveProbe {
             return false
         }
         var downloaded = false
-        if let port = batch.proxyPort {
+        if let port = batch.proxyPort, await verifyHTTPS(through: port) {
             do {
                 let sample = try await HarborProxyDownload.measure(port: port, seconds: 45, cancelled: { false })
                 downloaded = true
@@ -149,6 +158,8 @@ struct VPNGateLiveProbe {
             } catch {
                 log("\(path.name) \(node.path) download failed: \(error.localizedDescription)")
             }
+        } else {
+            log("\(path.name) \(node.path) download prewarm failed")
         }
         let released = await batch.close()
         return downloaded && released

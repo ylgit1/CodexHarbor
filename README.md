@@ -30,6 +30,10 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 可用 SHA-256 校验清单核验 v0.1.38 DMG 的完整性。[下载校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/SHA256SUMS)
 
+**v0.1.42 预览版**
+
+VPN Gate 批量测速缩短握手失败时的等待，下载测速可单独执行。修复主程序退出后的代理清理，以及应用升级后后台代理服务更新。安装包适用于 Apple 芯片 Mac，要求 macOS 14 或更新版本，使用本地证书签名，未经 Apple 公证。[GitHub 预览版](https://github.com/ylgit1/CodexHarbor/releases/tag/v0.1.42-preview) · [Gitee 预览版](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.42-preview)
+
 **v0.1.41 预览版**
 
 网络代理的卡片和列表按地址与端口显示一条节点。活动连接优先显示，其他地址优先展示实测延迟较低的节点。[GitHub 预览版](https://github.com/ylgit1/CodexHarbor/releases/tag/v0.1.41-preview) · [Gitee 预览版](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.41-preview)
@@ -450,9 +454,11 @@ Transport Installer 当前同时包含 Apple Silicon（arm64）与 Intel（x86_6
 
 从上方「下载安装」下载 v0.1.34 DMG，双击打开后将 `Codex Harbor.app` 拖入 `Applications`。Gitee Raw 大文件可能要求登录，无法直接下载时可使用 GitHub 公共下载地址。安装前建议校验 SHA-256。安装包尚未经过 Apple 公证，其他 Mac 首次打开时可能需要在「系统设置 → 隐私与安全性」中手动允许。
 
-构建脚本会优先沿用已安装 Agent 的签名证书，并自动识别有效的 **Apple Development / Developer ID Application** 证书或本机固定名称的自签名证书；`HarborChatGPTAgent` 使用 `com.codexharbor.agent` 代码签名标识。
+本地升级包沿用已安装应用的代码签名证书。构建脚本在编译前核对证书指纹，即使显式指定了签名身份，也会拦截证书不同的原位升级包。全新构建可使用有效的 **Apple Development / Developer ID Application** 证书或本地自签名证书。
 
-已配置专用本地签名身份时，构建脚本优先读取 `~/Library/Application Support/CodexHarbor/CodeSigning/profile.json`（可用 `CODEX_HARBOR_SIGNING_PROFILE` 指定其他配置），按证书指纹固定身份，并自动解锁专用签名钥匙串。配置缺失、凭据不可用或证书失效会停止打包，不会默默改用 ad-hoc 签名；显式设置 `CODEX_HARBOR_SIGN_IDENTITY` 仍可覆盖。签名前先检查身份，避免完成编译后才发现问题。
+默认签名配置位于 `~/Library/Application Support/CodexHarbor/CodeSigning/profile.json`。若旧版使用其他证书，脚本会查找指纹一致的已保存配置并解锁对应的专用签名钥匙串。也可以用 `CODEX_HARBOR_SIGNING_PROFILE` 选择已保存的配置。原证书或凭据不可用时，打包会在编译前停止。
+
+要创建一套由自己设密码的签名身份，运行 `python3 Scripts/reset-local-signing.py --prompt-password`。新专用钥匙串验证通过后才会成为默认配置，密码由本机输入。钥匙串上锁时可再次输入原密码解锁。已明确选择新证书时，可以用 `--no-install --prepare-signing-transition` 和指定的 `CODEX_HARBOR_SIGNING_PROFILE` 准备换签包。
 
 专用签名目录中的加密 `identity.p12`、钥匙串及凭据文件只应保留在本机或安全备份中，不得提交 Git 或放入安装包。后续更新应继续使用同一证书和私钥；切换签名身份后，首次访问现有受保护条目仍可能需要重新授权。
 

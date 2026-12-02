@@ -253,6 +253,7 @@ final class HarborProbeDiagnostics: @unchecked Sendable {
         var handshakes = 0
         var interrupted = false
         var issue: HarborProxyProbeIssue?
+        var authenticationRejected = false
     }
 
     let pipe = Pipe()
@@ -299,11 +300,16 @@ final class HarborProbeDiagnostics: @unchecked Sendable {
             let message = line.lowercased()
             if message.contains("handshake complete:") {
                 tunnel.handshakes += 1
+                tunnel.authenticationRejected = false
             } else if message.contains("openvpn link closed") || message.contains("error reading packet from openvpn link") {
                 tunnel.interrupted = true
             }
-            if message.contains("auth_failed") {
+            if let rejection = message.range(of: "auth_failed") {
                 tunnel.issue = .authentication
+                // Extended AUTH_FAILED messages may request retry or a new
+                // authentication session. End early only for a bare reject.
+                tunnel.authenticationRejected = message[rejection.upperBound...]
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \t\r\n\"')]")).isEmpty
             } else if message.contains("connect openvpn server:") {
                 tunnel.issue = message.contains("refused") ? .portUnreachable : .upstreamFailed
             } else if message.contains("make openvpn handshake:") {

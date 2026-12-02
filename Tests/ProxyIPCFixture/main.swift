@@ -32,11 +32,25 @@ struct FixtureMain {
                 withExtendedLifetime(delegate) {}
             }
         }
+        if args[1] == "refresh", args.count == 5,
+           ["gui/\(getuid())", "user/\(getuid())"].contains(args[4]) {
+            do {
+                let refreshed = try await HarborProxyLoginPolicy.refreshStaleHelper(
+                    target: args[4] + "/" + label, legacyPlist: root.appendingPathComponent("fixture.plist"),
+                    helper: root.appendingPathComponent("server"), root: root, mayReload: { true })
+                print(refreshed.rawValue)
+                exit(0)
+            } catch {
+                print(error.localizedDescription)
+                exit(2)
+            }
+        }
         guard args[1] == "client", args.count == 6, let port = Int(args[5]),
               (28000...28998).contains(port), port % 2 == 0 else { exit(64) }
         let command: HarborProxyAgentCommand
         switch args[4] {
         case "inspect": command = .inspect
+        case "quit": command = .quitWhenIdle
         case "open": command = .openGateway(port: port)
         case "stop": command = .stopGateway(port: port)
         case "resident-start":
@@ -57,10 +71,12 @@ struct FixtureMain {
         let request = try! JSONEncoder().encode(HarborProxyAgentRequest(command))
         let data = try? await HarborProxyAgentTransport.send(request, over: connection, timeout: .seconds(8))
         connection.invalidate()
-        guard let data, let reply = try? JSONDecoder().decode(HarborProxyAgentReply.self, from: data),
-              reply.errorCode == nil, let snapshot = reply.snapshot else {
+        guard let data, let reply = try? JSONDecoder().decode(HarborProxyAgentReply.self, from: data) else {
             print("RPC_REJECTED"); exit(2)
         }
+        if let error = reply.errorCode { print(error); exit(2) }
+        if case .quitWhenIdle = command { print("{}"); return }
+        guard let snapshot = reply.snapshot else { print("RPC_REJECTED"); exit(2) }
         let encoder = JSONEncoder()
         print(String(decoding: try! encoder.encode(snapshot), as: UTF8.self))
     }

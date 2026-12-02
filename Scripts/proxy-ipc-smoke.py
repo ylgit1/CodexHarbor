@@ -65,7 +65,7 @@ def main():
     service = domain + "/" + label
 
     with tempfile.TemporaryDirectory(prefix="harbor-ipc-test-") as directory:
-        root = Path(directory)
+        root = Path(directory).resolve()
         root.chmod(0o700)
         server, client, wrong, adhoc = [root / name for name in ["server", "client", "wrong", "adhoc"]]
         for path, signer, identifier in [
@@ -98,8 +98,8 @@ def main():
             "Label": label,
             "ProgramArguments": [str(server), "server", label, str(root)],
             "MachServices": {label: True},
-            "KeepAlive": {"PathState": {str(marker): True}},
-            "RunAtLoad": False, "ProcessType": "Background", "ThrottleInterval": 1,
+            "KeepAlive": {"SuccessfulExit": False} if resident else {"PathState": {str(marker): True}},
+            "RunAtLoad": resident, "ProcessType": "Background", "ThrottleInterval": 1,
             "StandardOutPath": str(root / "stdout.log"),
             "StandardErrorPath": str(root / "stderr.log"),
         }))
@@ -116,6 +116,7 @@ def main():
             assert result.returncode in (2, 3, -signal.SIGTRAP), f"Unexpected rejection result: {result.returncode}"
             assert not result.stdout.lstrip().startswith("{"), "Rejected peer received a successful snapshot"
             print("Rejected fixture client status=" + str(result.returncode), flush=True)
+            return result.stdout.strip()
 
         def pid():
             info = run(["/bin/launchctl", "print", service], check=False)
@@ -130,6 +131,21 @@ def main():
                 except OSError:
                     return False
             return True
+
+        def quit_and_reopen():
+            previous_pid = pid()
+            assert previous_pid is not None
+            rpc(client, "quit")
+            deadline = time.monotonic() + 4
+            while pid() is not None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            assert pid() is None and not listening(), "The helper did not exit after its client disconnected"
+            registration = run(["/bin/launchctl", "print", service]).stdout
+            assert "last exit code = 0" in registration, "The helper did not exit normally"
+            snapshot = rpc(client, "inspect")
+            assert pid() not in (None, previous_pid) and snapshot.get("mihomoResident") is None
+            assert not snapshot["gateways"]
+            print("PASS: idle helper exited normally; the same registration started it again on demand", flush=True)
 
         registered = False
         try:
@@ -157,6 +173,8 @@ def main():
                 assert state["routingPolicy"] == {"ruleMode": False, "forcedDomains": [], "localHostAddresses": {}}
                 old_pid = pid()
                 assert old_pid is not None
+                assert rpc(client, "quit", expected=False) == "AGENT_STILL_IN_USE"
+                assert pid() == old_pid and listening()
                 rpc(wrong, "resident-stop", expected=False)
                 rpc(adhoc, "resident-stop", expected=False)
                 assert rpc(client, "inspect")["mihomoResident"]["pid"] == core_pid
@@ -194,6 +212,12 @@ def main():
                 assert snapshot.get("mihomoResident") is None and not marker.exists()
                 assert not listening() and not (root / "mihomo-resident.json").exists()
                 print("PASS: explicit resident stop released listeners and recovery journal", flush=True)
+                recovery = root / "system-recovery.json"
+                recovery.touch(mode=0o600)
+                assert rpc(client, "quit", expected=False) == "AGENT_STILL_IN_USE"
+                assert pid() is not None
+                recovery.unlink()
+                quit_and_reopen()
                 return
             snapshot = rpc(client, "open")
             assert snapshot["gateways"][0]["port"] == port and snapshot["gateways"][0]["ready"]
@@ -221,9 +245,39 @@ def main():
             assert not snapshot["gateways"][0]["healthy"]
             assert snapshot["gateways"][0].get("routingBackendID") is None
             print("PASS: launchd restarted killed fixture, signed XPC reconnected, fixed ports restored fail-closed", flush=True)
+
+            def refresh():
+                result = run([client, "refresh", label, root, domain], timeout=12, check=False)
+                if result.returncode:
+                    info = run(["/bin/launchctl", "print", service], check=False).stdout
+                    paths = [line.strip() for line in info.splitlines()
+                             if line.strip().startswith(("path = ", "program = "))]
+                    raise RuntimeError(f"Helper refresh failed: {result.stdout.strip()} {paths}")
+                return result.stdout.strip()
+
+            running = pid()
+            assert running is not None and refresh() == "current"
+            replacement = root / "replacement"
+            previous = root / "previous"
+            shutil.copy2(FIXTURE, replacement)
+            run(["/usr/bin/codesign", "--force", "--sign", identity, *keychain_args,
+                 "--identifier", "com.codexharbor.proxy-agent", "--options", "restrict", replacement], timeout=30)
+            os.link(server, previous)
+            os.replace(replacement, server)
+            assert refresh() == "deferred"
+            assert pid() == running and listening(), "Upgrade disturbed the live service"
+            os.replace(server, replacement)
+            os.replace(previous, server)
             snapshot = rpc(client, "stop")
             assert not snapshot["gateways"] and not marker.exists()
             print("PASS: explicit stop removed listener ownership and keepalive marker", flush=True)
+            os.replace(replacement, server)
+            assert refresh() == "reloaded"
+            assert not rpc(client, "inspect")["gateways"] and not listening()
+            assert pid() is not None and pid() != running
+            assert refresh() == "current"
+            print("PASS: replaced on-disk helper deferred while active and reloaded once idle before XPC", flush=True)
+            quit_and_reopen()
         finally:
             if registered:
                 run(["/bin/launchctl", "bootout", service], check=False)

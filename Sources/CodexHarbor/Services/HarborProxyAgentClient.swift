@@ -1,3 +1,4 @@
+import AppKit
 import CodexHarborCore
 import CryptoKit
 import Darwin
@@ -11,13 +12,16 @@ final class HarborProxyAgentClient {
     static let shared = HarborProxyAgentClient()
 
     enum Failure: LocalizedError {
-        case helperMissing, registrationFailed, approvalRequired, migrationUnsafe, disconnected, invalidReply, remote(String)
+        case helperMissing, registrationFailed, approvalRequired, migrationUnsafe, staleHelperInUse, incompatibleHelper
+        case disconnected, invalidReply, remote(String)
         var errorDescription: String? {
             switch self {
             case .helperMissing: "安装包缺少独立代理服务"
             case .registrationFailed: "无法注册用户级代理服务"
             case .approvalRequired: "请在代理设置中授权后台服务，或前往系统设置允许后台运行"
             case .migrationUnsafe: "请先正常断开代理并完成系统代理恢复，再迁移后台服务"
+            case .staleHelperInUse: "旧版代理助手暂不能重载，请在原版本断开代理并退出后再升级"
+            case .incompatibleHelper: "当前安装包的后台助手版本不兼容，请使用完整的新版本安装包"
             case .disconnected: "代理服务控制连接已断开"
             case .invalidReply: "代理服务返回无效响应"
             case .remote("AGENT_STARTING"): "独立代理服务正在恢复上次连接"
@@ -43,6 +47,7 @@ final class HarborProxyAgentClient {
     private var connectionID: UUID?
     private var registering: Task<Void, any Error>?
     private var heartbeatTask: Task<Void, Never>?
+    private var refreshWhenIdle = false
 
     private var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents", isDirectory: true)
@@ -149,7 +154,10 @@ final class HarborProxyAgentClient {
 
     private func ensureRegistered() async throws {
         if let registering { return try await registering.value }
-        let task = Task { try await self.registerIfNeeded() }
+        let task = Task {
+            try await self.registerIfNeeded()
+            try await self.refreshRegisteredHelper()
+        }
         registering = task
         defer { registering = nil }
         try await task.value
@@ -198,6 +206,23 @@ final class HarborProxyAgentClient {
         }
     }
 
+    private func refreshRegisteredHelper() async throws {
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/HarborProxyAgent").standardizedFileURL
+        let legacy = hasLegacyPlist ? plistURL : nil
+        if let legacy, try HarborProxyLoginPolicy.legacyHelper(at: legacy) != helper {
+            throw Failure.migrationUnsafe
+        }
+        let refresh = try await HarborProxyLoginPolicy.refreshStaleHelper(
+            target: domain + "/" + HarborProxyAgentConstants.label, legacyPlist: legacy,
+            helper: helper, root: HarborProxyAgentConstants.root
+        ) {
+            NSRunningApplication.runningApplications(withBundleIdentifier: HarborProxyAgentConstants.appIdentifier)
+                .allSatisfy { $0.processIdentifier == getpid() || $0.isTerminated }
+        }
+        refreshWhenIdle = refresh == .deferred
+        if refresh == .reloaded { disconnect() }
+    }
+
     private func connect() async throws -> NSXPCConnection {
         if let connection { return connection }
         try await ensureRegistered()
@@ -240,6 +265,30 @@ final class HarborProxyAgentClient {
 
     func disconnect() {
         if let id = connectionID { invalidate(id) }
+    }
+
+    func quitIdleHelper() async {
+        defer { disconnect() }
+        let target = domain + "/" + HarborProxyAgentConstants.label
+        do {
+            if connection == nil {
+                guard try await HarborProxyLoginPolicy.runningHelperPID(target: target) != nil else { return }
+            }
+            _ = try await call(.quitWhenIdle, timeout: .seconds(2))
+            let pid = try await HarborProxyLoginPolicy.runningHelperPID(target: target)
+            disconnect()
+            guard let pid else { return }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while try await HarborProxyLoginPolicy.runningHelperPID(target: target) == pid {
+                guard ContinuousClock.now < deadline else {
+                    NSLog("HarborProxy quit: proxy helper exit was not confirmed")
+                    return
+                }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+        } catch {
+            NSLog("HarborProxy quit: idle helper could not exit (%d)", (error as NSError).code)
+        }
     }
 
     func call(_ command: HarborProxyAgentCommand, timeout: Duration = .seconds(15)) async throws -> HarborProxyAgentReply {
@@ -302,6 +351,9 @@ final class HarborProxyAgentClient {
             if !independentProbe, let activeConnectionID {
                 invalidate(activeConnectionID)
             }
+            if refreshWhenIdle, error is HarborProxyAgentTransport.Failure {
+                throw Failure.staleHelperInUse
+            }
             throw error
         }
 
@@ -335,58 +387,18 @@ final class HarborProxyAgentClient {
         return snapshot
     }
 
-    /// Reuse the user's already approved launchd job. The old binary can be
-    /// restarted only after every legacy listener and engine is released.
     func ensureMihomoAgent(requiringIdleStart: Bool = false) async throws -> HarborProxyAgentSnapshot {
-        func supportsRequiredFeatures(_ snapshot: HarborProxyAgentSnapshot) -> Bool {
-            snapshot.supportsMihomoResident == true &&
-                snapshot.supportsMihomoApplicationPolicy == true &&
-                (!requiringIdleStart || (snapshot.supportsMihomoIdleStart == true && snapshot.supportsProbeTarget == true))
+        if refreshWhenIdle, connection != nil,
+           HarborProxyLoginPolicy.isQuiescent(root: HarborProxyAgentConstants.root) {
+            try await ensureRegistered()
         }
         let state = try await inspect()
-        if supportsRequiredFeatures(state) { return state }
-        guard state.gateways.isEmpty, state.engines.isEmpty, state.operationInProgress != true,
-              (state.pendingLaunchPorts ?? [:]).isEmpty, state.mihomoResident == nil,
-              HarborProxyLoginPolicy.isQuiescent(root: HarborProxyAgentConstants.root) else {
-            throw Failure.migrationUnsafe
+        guard !refreshWhenIdle else { throw Failure.staleHelperInUse }
+        guard state.supportsMihomoResident == true, state.supportsMihomoApplicationPolicy == true,
+              !requiringIdleStart || (state.supportsMihomoIdleStart == true && state.supportsProbeTarget == true) else {
+            throw Failure.incompatibleHelper
         }
-        let legacy = hasLegacyPlist
-        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/HarborProxyAgent").standardizedFileURL
-        if legacy {
-            guard try HarborProxyLoginPolicy.legacyHelper(at: plistURL) == helper else { throw Failure.migrationUnsafe }
-        } else {
-            guard hasBundledService, service.status == .enabled else { throw Failure.approvalRequired }
-        }
-        try HarborAgentSigningRequirement.verifyPeer(at: helper, identifier: HarborProxyAgentConstants.label)
-        let launchctl = URL(fileURLWithPath: "/bin/launchctl")
-        let target = domain + "/" + HarborProxyAgentConstants.label
-        let result = try await HarborProxyCommand.run(launchctl, arguments: ["print", target], timeout: 3, outputLimit: 65536)
-        let fields = String(decoding: result.data, as: UTF8.self).split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-        guard result.status == 0,
-              fields.contains("program = " + helper.path),
-              !legacy || fields.contains("path = " + plistURL.path),
-              HarborProxyLoginPolicy.isQuiescent(root: HarborProxyAgentConstants.root) else {
-            throw Failure.migrationUnsafe
-        }
-        disconnect()
-        if legacy {
-            let unloaded = try await HarborProxyCommand.run(launchctl, arguments: ["bootout", target], timeout: 8, outputLimit: 0)
-            guard unloaded.status == 0 else { throw Failure.registrationFailed }
-            let loaded = try await HarborProxyCommand.run(launchctl, arguments: ["bootstrap", domain, plistURL.path],
-                                                         timeout: 8, outputLimit: 0)
-            guard loaded.status == 0 else { throw Failure.registrationFailed }
-        } else {
-            let stopped = try await HarborProxyCommand.run(launchctl, arguments: ["kill", "SIGTERM", target],
-                                                          timeout: 4, outputLimit: 0)
-            guard stopped.status == 0 else { throw Failure.registrationFailed }
-        }
-        for _ in 0..<5 {
-            if let updated = try? await inspect(), supportsRequiredFeatures(updated) { return updated }
-            disconnect()
-            try await Task.sleep(for: .milliseconds(500))
-        }
-        throw Failure.registrationFailed
+        return state
     }
 
     func startMihomo(nodes: [HarborProxyNode], selectedID: String?, httpPort: Int,

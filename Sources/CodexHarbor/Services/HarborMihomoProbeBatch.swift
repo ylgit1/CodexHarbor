@@ -107,7 +107,8 @@ final class HarborMihomoProbeBatch: @unchecked Sendable {
     }
 
     func measure(_ node: HarborProxyNode, timeoutMilliseconds: Int = 20_000,
-                 target: URL = HarborNodeLatencyTester.realPingURL) async -> HarborNodeDelayReport {
+                 target: URL = HarborNodeLatencyTester.realPingURL,
+                 verifyRelayDownload: Bool = true) async -> HarborNodeDelayReport {
         guard lock.withLock({ !closed }), signatures[node.id] == node.endpointSignature,
               !cancellation.isCancelled, !Task.isCancelled, resource.process.isRunning,
               let lease = await HarborProbeBudget.requests.acquire(cancellation) else {
@@ -116,7 +117,8 @@ final class HarborMihomoProbeBatch: @unchecked Sendable {
         let task = Task { () -> HarborNodeDelayReport in
             if node.protocolName == "openvpn" {
                 guard let port = relayPorts[node.id] else { return .skipped("VPN Gate 测速入口未就绪") }
-                return await measureRelay(node, port: port, timeoutMilliseconds: timeoutMilliseconds)
+                return await measureRelay(node, port: port, timeoutMilliseconds: timeoutMilliseconds,
+                                          verifyDownload: verifyRelayDownload)
             }
             let name = HarborMihomoCatalog.internalName(for: node)
             do {
@@ -149,26 +151,51 @@ final class HarborMihomoProbeBatch: @unchecked Sendable {
     }
 
     private func measureRelay(_ node: HarborProxyNode, port: Int,
-                              timeoutMilliseconds: Int) async -> HarborNodeDelayReport {
+                              timeoutMilliseconds: Int, verifyDownload: Bool) async -> HarborNodeDelayReport {
         let name = HarborMihomoCatalog.internalName(for: node)
         let before = diagnostics?.tunnel(named: name).handshakes ?? 0
         var target = HarborNodeLatencyTester.openVPNVerificationURL
         var expected = 204
-        var first = await requestRelay(port: port, url: target, expected: expected,
-                                      timeout: Double(timeoutMilliseconds) / 1_000)
+        // The inbound may reject its first dial before OpenVPN has finished
+        // the handshake. A per-request timeout is not the full tunnel budget.
+        let started = ContinuousClock.now
+        let deadline = started + .milliseconds(max(1_000, timeoutMilliseconds))
+        var first = RelayRequest(milliseconds: nil, issue: nil, proxyConnected: false, receivedHTTPResponse: false)
         var alternate = false
-        let handshakeCompleted = (diagnostics?.tunnel(named: name).handshakes ?? 0) > before
-        if first.milliseconds == nil, first.proxyConnected,
-           handshakeCompleted || first.receivedHTTPResponse,
-           !cancellation.isCancelled, !Task.isCancelled {
-            let backup = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
-            let result = await requestRelay(port: port, url: backup, expected: 200, timeout: 5)
-            if result.milliseconds != nil {
-                target = backup
-                expected = 200
-                first = result
-                alternate = true
+        var handshakeCompleted = false
+        while ContinuousClock.now < deadline, diagnostics?.tunnel(named: name).authenticationRejected != true {
+            guard !cancellation.isCancelled, !Task.isCancelled else { return .skipped("测试已取消") }
+            let remaining = ContinuousClock.now.duration(to: deadline).components
+            let timeout = min(12, max(1, Double(remaining.seconds) + Double(remaining.attoseconds) / 1e18))
+            first = await requestRelay(port: port, url: target, expected: expected, timeout: timeout)
+            let tunnel = diagnostics?.tunnel(named: name)
+            handshakeCompleted = (tunnel?.handshakes ?? 0) > before
+            if first.milliseconds != nil || tunnel?.authenticationRejected == true { break }
+            // A rejected attempt is evidence, not permanent proof that the
+            // volunteer relay cannot connect. Try the independent target
+            // within the same bounded window even without handshake logs.
+            if ContinuousClock.now < deadline {
+                let backup = URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!
+                let left = ContinuousClock.now.duration(to: deadline).components
+                let result = await requestRelay(port: port, url: backup, expected: 200,
+                    timeout: min(12, max(1, Double(left.seconds) + Double(left.attoseconds) / 1e18)))
+                let tunnel = diagnostics?.tunnel(named: name)
+                handshakeCompleted = handshakeCompleted || (tunnel?.handshakes ?? 0) > before
+                if result.milliseconds != nil {
+                    target = backup
+                    expected = 200
+                    first = result
+                    alternate = true
+                    break
+                }
+                if tunnel?.authenticationRejected == true { break }
             }
+            guard ContinuousClock.now < deadline else { break }
+            do { try await Task.sleep(for: .seconds(1)) } catch { return .skipped("测试已取消") }
+        }
+        let elapsed = started.duration(to: .now).components
+        let coldStart = first.milliseconds.map { _ in
+            max(1, Int(elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000))
         }
         var failure = first.issue
         var attempts = 0
@@ -184,19 +211,47 @@ final class HarborMihomoProbeBatch: @unchecked Sendable {
             }
         }
         guard !cancellation.isCancelled, !Task.isCancelled else { return .skipped("测试已取消") }
+        // Measure only warm VPN Gate tunnels. Bound each candidate to 128 KiB
+        // and twelve seconds including fresh TLS setup. Ordinary OpenVPN
+        // profiles keep latency-only tests. Transfer rate excludes setup.
+        var download: HarborVPNGateMeasurement.DownloadCheck?
+        if verifyDownload, node.security.hasPrefix("vpngate-"), !samples.isEmpty,
+           before == 0, let tunnel = diagnostics?.tunnel(named: name),
+           tunnel.handshakes == 1, !tunnel.interrupted {
+            do {
+                let sample = try await HarborProxyDownload.measure(port: port, seconds: 12,
+                    bytes: HarborVPNGateProbePolicy.downloadSampleBytes,
+                    cancelled: { self.cancellation.isCancelled })
+                let bytesPerSecond = sample.mebibytesPerSecond * 1_048_576
+                if bytesPerSecond.isFinite, bytesPerSecond > 0, bytesPerSecond < Double(Int.max) {
+                    let rate = Int(bytesPerSecond)
+                    download = .measured(bytesPerSecond: rate)
+                    if rate < HarborVPNGateProbePolicy.minimumBytesPerSecond { failure = .downloadTooSlow }
+                } else {
+                    download = .failed
+                    failure = .downloadFailed
+                }
+            } catch {
+                download = .failed
+                failure = .downloadFailed
+            }
+        }
+        guard !cancellation.isCancelled, !Task.isCancelled else { return .skipped("测试已取消") }
         let tunnel = diagnostics?.tunnel(named: name)
         let reused = !samples.isEmpty && before == 0 && tunnel?.handshakes == 1 && tunnel?.interrupted == false
-        let evidence = HarborVPNGateMeasurement(firstResponseMilliseconds: first.milliseconds,
+        let evidence = HarborVPNGateMeasurement(firstResponseMilliseconds: coldStart,
             attempts: attempts, successfulSamples: samples, reusedTunnel: reused,
-            usedAlternateTarget: alternate)
+            usedAlternateTarget: alternate, downloadCheck: download)
         let issue: HarborProxyProbeIssue?
-        if first.milliseconds == nil && !handshakeCompleted && !first.receivedHTTPResponse {
+        if first.milliseconds == nil, tunnel?.authenticationRejected == true {
+            issue = .authentication
+        } else if first.milliseconds == nil && !handshakeCompleted && !first.receivedHTTPResponse {
             issue = tunnel?.issue ?? (failure == .requestTimeout ? .tunnelTimeout : failure)
         } else {
             issue = failure ?? (alternate ? .targetFailure : nil)
         }
         return HarborNodeDelayReport(milliseconds: evidence.medianMilliseconds, failure: issue?.title,
-            coldStartMilliseconds: alternate ? nil : first.milliseconds, vpnGateMeasurement: evidence, issue: issue)
+            coldStartMilliseconds: coldStart, vpnGateMeasurement: evidence, issue: issue)
     }
 
     private func requestRelay(port: Int, url: URL, expected: Int, timeout: Double) async -> RelayRequest {

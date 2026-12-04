@@ -3,6 +3,26 @@ import Testing
 
 @Suite("System proxy recovery state")
 struct HarborProxyRecoveryPolicyTests {
+    @Test("Network service handoff skips repeat notifications and coalesces interrupted changes")
+    func switchesPrimaryNetworkService() {
+        var handoff = HarborSystemProxyHandoff(serviceID: "wifi")
+        #expect(handoff.takePendingService() == nil)
+        handoff.observe(serviceID: "wifi")
+        #expect(handoff.takePendingService() == nil)
+
+        handoff.observe(serviceID: "hotspot")
+        handoff.observe(serviceID: nil)
+        #expect(handoff.takePendingService() == nil)
+        handoff.observe(serviceID: "ethernet")
+        handoff.observe(serviceID: "hotspot")
+        #expect(handoff.takePendingService() == "hotspot")
+        #expect(handoff.takePendingService() == nil)
+
+        handoff.observe(serviceID: nil)
+        handoff.observe(serviceID: "hotspot")
+        #expect(handoff.takePendingService() == "hotspot")
+    }
+
     @Test("Active owned proxy must not be labeled as pending recovery")
     func runningOwnedProxy() {
         #expect(!HarborProxyRecoveryPolicy.requiresRecovery(

@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import CryptoKit
+import Darwin
 
 /// Both endpoints must be signed by the same persistent signing identity.
 /// An ad-hoc signed or unsigned executable is deliberately not trusted.
@@ -22,7 +23,7 @@ public enum HarborAgentSigningRequirement {
         return "identifier \"\(identifier)\" and certificate leaf = H\"\(hash)\""
     }
 
-    /// Verify the bundled peer before registering its launchd job. A valid
+    /// Verify the bundled peer before opening its control channel. A valid
     /// signature alone does not establish the required identifier or signer.
     public static func verifyPeer(at url: URL, identifier: String) throws {
         _ = try verifiedPeer(at: url, identifier: identifier)
@@ -41,27 +42,28 @@ public enum HarborAgentSigningRequirement {
         return code
     }
 
-    /// Validate the running image against the signed helper's code directory.
-    /// Reading a process's static signature alone can read the replacement on disk.
-    package static func runningPeerMatchesBundle(pid: pid_t, at url: URL, identifier: String) throws -> Bool {
-        let bundled = try verifiedPeer(at: url, identifier: identifier)
-        var information: CFDictionary?
-        guard SecCodeCopySigningInformation(bundled, [], &information) == errSecSuccess,
-              let hash = (information as? [String: Any])?[kSecCodeInfoUnique as String] as? Data,
-              !hash.isEmpty else { throw Failure.untrusted }
-        let hex = hash.map { String(format: "%02x", $0) }.joined()
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString("cdhash H\"\(hex)\"" as CFString, [], &requirement) == errSecSuccess,
-              let requirement else { throw Failure.untrusted }
-        var running: SecCode?
-        let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &running) == errSecSuccess,
-              let running else { return false }
-        return SecCodeCheckValidity(running, [], requirement) == errSecSuccess
-    }
-
     public static func authenticate(_ connection: NSXPCConnection, identifier: String) throws {
         connection.setCodeSigningRequirement(try forPeer(identifier: identifier))
+    }
+
+    package static func authenticateParentProcess(_ pid: pid_t, identifier: String) throws {
+        guard pid == getppid() else { throw Failure.untrusted }
+        try verifyRunningPeer(pid, identifier: identifier)
+        guard pid == getppid() else { throw Failure.untrusted }
+    }
+
+    package static func verifyRunningPeer(_ pid: pid_t, identifier: String) throws {
+        var requirement: SecRequirement?
+        let expression = try forPeer(identifier: identifier)
+        let attributes = [kSecGuestAttributePid as String: NSNumber(value: pid)] as CFDictionary
+        var running: SecCode?
+        guard pid > 1,
+              SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecCodeCopyGuestWithAttributes(nil, attributes, [], &running) == errSecSuccess,
+              let running, SecCodeCheckValidity(running, [], requirement) == errSecSuccess else {
+            throw Failure.untrusted
+        }
     }
 
     enum Failure: Error { case untrusted }

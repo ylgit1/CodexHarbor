@@ -23,12 +23,17 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [稳定版 DMG · GitHub 公共下载（无需登录）](https://raw.githubusercontent.com/ylgit1/CodexHarbor/release-assets/latest/Codex-Harbor-arm64.dmg)
-- [Gitee 发行版安装包（按版本选择附件）](https://gitee.com/yangxiaoyong01/CodexHarbor/releases)
-- [v0.1.38 固定版本 · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/Codex-Harbor-v0.1.38-arm64.dmg)
-- Gitee 发布附件独立于 GitHub，需要单独上传和核验；以发行版页面显示的实际附件为准，未同步完成时请先从 GitHub 下载。
+- [v0.1.43 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.43/Codex-Harbor-v0.1.43-local-arm64.dmg)
+- [v0.1.43 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.43)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.43/SHA256SUMS)
 
-可用 SHA-256 校验清单核验 v0.1.38 DMG 的完整性。[下载校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.38/SHA256SUMS)
+**v0.1.43 更新**
+
+Mihomo 随应用启动。升级后自动清理可验证的旧代理服务和登录登记。关窗后代理继续运行，
+退出应用时先恢复 Harbor 接管的系统代理，再停止内核。修复订阅目录更新取消时影响正在使用的代理的问题。
+
+安装包适用于 macOS 14 或更新版本的 Apple 芯片 Mac，使用本地证书签名，未经 Apple 公证。
+首次打开如遇系统拦截，可在核对来源和 SHA-256 后按 Apple 的指引在系统设置中确认。[在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
 
 **v0.1.42 预览版**
 
@@ -156,25 +161,25 @@ flowchart LR
     G --> H[Workspace / Git / Command / Coding Task]
 ```
 
-### Network Proxy 3.0（开发分支，尚未发布）
+### Network Proxy 3.0
 
 网络代理使用一个常驻 Mihomo 主核心。HTTP/HTTPS 默认监听 \`127.0.0.1:18080\`，
 SOCKS5 默认监听 \`127.0.0.1:18081\`。仅在断开后手动修改固定端口。普通节点使用原生
 Selector 和 Provider；选择节点不等待外网验证、不重新绑定端口、不自动更换节点。
 连接、后续恢复及测速只启动 Mihomo。VPN Gate 使用隔离的 Mihomo OpenVPN 通道，指定底层时
 要求 Mihomo 支持对应配置。无法转换的节点保留在目录中，连接时报告不兼容。
-启动时先释放可验证身份的旧进程和 Harbor 自己接管的系统代理，再初始化新版 Mihomo。
-默认等待手动选点。关窗隐藏界面，真正退出时恢复系统代理并停止内核。
+Mihomo 随应用启动。升级时先恢复 Harbor 接管的系统代理，再关闭和清理已确认归属的旧代理服务。
+默认等待手动选点。关窗隐藏界面，退出应用会恢复系统代理并停止内核。主界面的清理等待上限为 3 秒，代理助手可继续收尾。
 
 **切换方式**：默认即时切换，仅关闭旧节点的代理连接；平滑切换保留可继续使用的旧连接，
 新连接走新节点。即时切换在确认选择后后台清理旧连接。特殊辅助隧道之间切换可能中断旧连接。在线修改规则使用原生配置重载，
 保留固定端口和选中节点；部分已有代理长连接可能中断，普通 Selector 切换不执行配置重载。
 本地核心就绪与远端健康状态独立，外网失败不自动回退或撤销系统代理。
 
-**系统代理与后台**：仅管理 Harbor 接管的 macOS HTTP/HTTPS/SOCKS 代理项，保留其他应用
+**系统代理与应用启动**：仅管理 Harbor 接管的 macOS HTTP/HTTPS/SOCKS 代理项，保留其他应用
 设置。可配置 macOS 登录时打开主界面，以及启动时恢复上次选择的普通节点。
 恢复只使用仍然存在且配置未变化的节点。手动断开后下次启动等待选点。
-旧版本监听器或系统代理所有权尚未安全释放时，禁止启动重复内核和替换程序。
+旧入口尚未安全释放时会提示重试启动，订阅和节点仍可查看。
 不启用 TUN，不保证绕过 macOS 系统代理的应用使用该节点。
 
 **订阅和测速**：节点、收藏、自定义名称和订阅保存在加密目录中，解密密钥由系统钥匙串管理。
@@ -212,7 +217,7 @@ WireGuard Endpoint 优选接受最多 5 个手动候选，依次隔离验证 Clo
 
 **切换代理的安全前提**：如果 v2rayN 当前仍控制系统代理（例如 127.0.0.1:10808），
 Harbor 拒绝覆盖；请先在 v2rayN 内清除系统代理，然后在 Harbor 内设置。设置前备份
-原代理参数，清除时按所有权检查恢复，避免覆盖其他程序的网络变更。关闭或退出时先恢复
+原代理参数，清除时按所有权检查恢复，避免覆盖其他程序的网络变更。退出应用时先恢复
 macOS 代理再终止代理内核；恢复失败时会保留内核，并在下次打开时继续核对。
 启动时对异常退出留下的系统代理快照尝试安全恢复，并按完整进程命令验证后清理孤立内核。
 忽略 macOS 系统代理的客户端需要自行配置。
@@ -452,7 +457,7 @@ Transport Installer 当前同时包含 Apple Silicon（arm64）与 Intel（x86_6
 
 ## 下载与安装
 
-从上方「下载安装」下载 v0.1.34 DMG，双击打开后将 `Codex Harbor.app` 拖入 `Applications`。Gitee Raw 大文件可能要求登录，无法直接下载时可使用 GitHub 公共下载地址。安装前建议校验 SHA-256。安装包尚未经过 Apple 公证，其他 Mac 首次打开时可能需要在「系统设置 → 隐私与安全性」中手动允许。
+从上方「下载安装」下载当前版本的 DMG，双击打开后将 `Codex Harbor.app` 拖入 `Applications`。Gitee Raw 大文件可能要求登录，无法直接下载时可使用 GitHub 公共下载地址。安装前建议校验 SHA-256。安装包尚未经过 Apple 公证，其他 Mac 首次打开时可能需要在「系统设置 → 隐私与安全性」中手动允许。
 
 本地升级包沿用已安装应用的代码签名证书。构建脚本在编译前核对证书指纹，即使显式指定了签名身份，也会拦截证书不同的原位升级包。全新构建可使用有效的 **Apple Development / Developer ID Application** 证书或本地自签名证书。
 

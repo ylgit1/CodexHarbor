@@ -55,7 +55,7 @@ struct HarborTechDashboardContent: View {
                  Color(red: 0.23, green: 0.34, blue: 0.49)
     }
 
-    private var systemProxyAvailable: Bool { proxy.running && proxy.healthy && proxy.systemManaged }
+    private var systemProxyAvailable: Bool { proxy.running && proxy.proxyRouteReady && proxy.systemManaged }
     private var codexModel: String {
         guard let modelName = model.environment.model, !modelName.isEmpty else { return "模型未识别" }
         return modelName
@@ -71,14 +71,17 @@ struct HarborTechDashboardContent: View {
     private var proxyState: String {
         if proxy.requiresRecovery { return "等待恢复" }
         if proxy.switchingNodeID != nil { return "正在切换" }
+        if proxy.connectionPhase == .offline { return "网络离线" }
+        if proxy.mihomoWaitingForNode { return "内核就绪 · 待选节点" }
         if proxy.running && proxy.checkingConnectivity { return "正在检测" }
-        if proxy.running && !proxy.healthy { return "连通性异常" }
+        if proxy.running && !proxy.proxyRouteReady { return "代理状态待确认" }
         if systemProxyAvailable { return "系统代理已接管" }
         if proxy.running { return "本地代理已启动" }
         return "未使用代理"
     }
     private var proxyColor: Color {
-        if proxy.requiresRecovery || (proxy.running && !proxy.healthy && !proxy.checkingConnectivity) {
+        if proxy.requiresRecovery || proxy.connectionPhase == .offline ||
+            (proxy.running && !proxy.proxyRouteReady && !proxy.mihomoWaitingForNode && !proxy.checkingConnectivity) {
             return HarborColors.orange
         }
         return systemProxyAvailable ? teal : (proxy.running ? electric : .secondary)

@@ -238,6 +238,7 @@ public enum HarborProxyAgentCommand: Codable, Sendable {
                              target: String? = nil)
     case inspectMihomoRoutes
     case stopMihomoResident
+    case finishApplicationQuit
     case beginCatalogTransfer(id: UUID, length: Int, digest: Data)
     case appendCatalogTransfer(id: UUID, offset: Int, chunk: Data)
     case finishCatalogTransfer(id: UUID)

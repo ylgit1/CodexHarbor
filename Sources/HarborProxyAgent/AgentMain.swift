@@ -8,23 +8,30 @@ struct HarborProxyAgentMain {
     @MainActor
     static func main() async {
         guard getuid() != 0 else { exit(64) }
-        if Array(CommandLine.arguments.dropFirst()) == ["--verify-package"] {
+        switch Array(CommandLine.arguments.dropFirst()) {
+        case ["--verify-package"]:
             exit(await verifyPackage() ? EXIT_SUCCESS : EXIT_FAILURE)
+        case ["--application-session"]:
+            exit(await serveApplicationSession())
+        case []:
+            // A leftover login job may still try to launch this executable.
+            exit(EXIT_SUCCESS)
+        default:
+            exit(64)
         }
-        // The release check never accesses the production journal, launchd
-        // job, system proxy or Keychain. The normal entry takes no arguments.
-        guard CommandLine.arguments.count == 1 else { exit(64) }
-        let runtime = HarborProxyAgentRuntime()
-        let listener = NSXPCListener(machServiceName: HarborProxyAgentConstants.label)
-        let delegate = AgentListenerDelegate(runtime: runtime)
-        listener.delegate = delegate
-        listener.resume()
-        await runtime.start()
-        // Retain listener/delegate for the entire launchd service lifetime.
-        while true {
-            try? await Task.sleep(for: .seconds(3600))
-            withExtendedLifetime(listener) {}
-            withExtendedLifetime(delegate) {}
+    }
+
+    @MainActor
+    private static func serveApplicationSession() async -> Int32 {
+        let parent = getppid()
+        do {
+            try HarborAgentSigningRequirement.authenticateParentProcess(parent,
+                identifier: HarborProxyAgentConstants.appIdentifier)
+            let channel = try HarborProxySessionChannel.inheritedPipes()
+            await HarborProxyAgentRuntime().serveApplicationSession(channel, peerPID: parent)
+            return EXIT_SUCCESS
+        } catch {
+            return EXIT_FAILURE
         }
     }
 

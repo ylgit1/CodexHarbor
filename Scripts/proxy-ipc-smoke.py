@@ -246,37 +246,9 @@ def main():
             assert snapshot["gateways"][0].get("routingBackendID") is None
             print("PASS: launchd restarted killed fixture, signed XPC reconnected, fixed ports restored fail-closed", flush=True)
 
-            def refresh():
-                result = run([client, "refresh", label, root, domain], timeout=12, check=False)
-                if result.returncode:
-                    info = run(["/bin/launchctl", "print", service], check=False).stdout
-                    paths = [line.strip() for line in info.splitlines()
-                             if line.strip().startswith(("path = ", "program = "))]
-                    raise RuntimeError(f"Helper refresh failed: {result.stdout.strip()} {paths}")
-                return result.stdout.strip()
-
-            running = pid()
-            assert running is not None and refresh() == "current"
-            replacement = root / "replacement"
-            previous = root / "previous"
-            shutil.copy2(FIXTURE, replacement)
-            run(["/usr/bin/codesign", "--force", "--sign", identity, *keychain_args,
-                 "--identifier", "com.codexharbor.proxy-agent", "--options", "restrict", replacement], timeout=30)
-            os.link(server, previous)
-            os.replace(replacement, server)
-            assert refresh() == "deferred"
-            assert pid() == running and listening(), "Upgrade disturbed the live service"
-            os.replace(server, replacement)
-            os.replace(previous, server)
             snapshot = rpc(client, "stop")
             assert not snapshot["gateways"] and not marker.exists()
             print("PASS: explicit stop removed listener ownership and keepalive marker", flush=True)
-            os.replace(replacement, server)
-            assert refresh() == "reloaded"
-            assert not rpc(client, "inspect")["gateways"] and not listening()
-            assert pid() is not None and pid() != running
-            assert refresh() == "current"
-            print("PASS: replaced on-disk helper deferred while active and reloaded once idle before XPC", flush=True)
             quit_and_reopen()
         finally:
             if registered:

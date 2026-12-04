@@ -38,10 +38,7 @@ copied_app="$install_stage/Codex Harbor.app"
 [[ -x "$mounted_app/Contents/Helpers/HarborChatGPTAgent" ]]
 [[ -x "$mounted_app/Contents/Helpers/HarborUsageCardAgent" ]]
 [[ -x "$mounted_app/Contents/Helpers/HarborProxyAgent" ]]
-agent_plist="$mounted_app/Contents/Library/LaunchAgents/com.codexharbor.proxy-agent.plist"
-/usr/bin/plutil -lint "$agent_plist"
-[[ "$(/usr/bin/plutil -extract Label raw -o - "$agent_plist")" == com.codexharbor.proxy-agent ]]
-[[ "$(/usr/bin/plutil -extract BundleProgram raw -o - "$agent_plist")" == Contents/Helpers/HarborProxyAgent ]]
+[[ ! -e "$mounted_app/Contents/Library/LaunchAgents/com.codexharbor.proxy-agent.plist" ]]
 [[ ! -e "$mounted_app/Contents/Resources/CodexHarbor_HarborUsageCardAgent.bundle/usage-card.js" ]]
 [[ ! -e "$mounted_app/Contents/Resources/CodexHarbor_CodexHarbor.bundle/CodexUsageCard-macOS-0.9.5.bundledata" ]]
 [[ -x "$mounted_app/Contents/Resources/Mihomo/$(uname -m)/mihomo" ]]

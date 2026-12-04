@@ -199,10 +199,10 @@ if [[ "$sign_identity" != "-" ]]; then
   echo "==> 稳定代码签名身份：$sign_authority"
 else
   if [[ "$install_app" == true ]]; then
-    echo "独立代理服务需要持久签名身份；拒绝安装无法建立认证 XPC 的版本。" >&2
+    echo "应用与代理助手需要使用相同的持久签名。" >&2
     exit 6
   fi
-  echo "==> 警告：没有有效的持久代码签名身份，仅允许生成开发包，独立代理服务不可用。" >&2
+  echo "==> 警告：没有有效的持久代码签名身份，仅允许生成开发包，代理助手需要持久签名。" >&2
   echo "    更新 Agent 后，macOS 可能要求重新开启辅助功能和屏幕录制授权。" >&2
   echo "    免费方案：用钥匙串访问 → 证书助理创建「Codex Harbor Local Code Signing」自签名代码签名证书。" >&2
   echo "    或者登录 Xcode 的免费 Apple Account / Personal Team 创建开发证书。" >&2
@@ -242,9 +242,6 @@ cp "$build_root/release/CodexHarbor" "$staging_app_path/Contents/MacOS/CodexHarb
 cp "$build_root/release/HarborChatGPTAgent" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent"
 cp "$build_root/release/HarborUsageCardAgent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"
 cp "$build_root/release/HarborProxyAgent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
-mkdir -p "$staging_app_path/Contents/Library/LaunchAgents"
-cp "$project_root/Resources/com.codexharbor.proxy-agent.plist" "$staging_app_path/Contents/Library/LaunchAgents/"
-/usr/bin/plutil -lint "$staging_app_path/Contents/Library/LaunchAgents/com.codexharbor.proxy-agent.plist"
 cp "$project_root/Resources/Info.plist" "$staging_app_path/Contents/Info.plist"
 # Stamp builds with a monotonic revision and exact Git commit.
 build_number="$(git -C "$project_root" rev-list --count HEAD 2>/dev/null || echo 13)"
@@ -350,7 +347,7 @@ if [[ -d "$installed_app_path" && "$(app_signing_fingerprint "$installed_app_pat
   exit 6
 fi
 source "$project_root/Scripts/proxy-deployment-guard.sh"
-proxy_unload_quiescent_agent || exit 6
+proxy_require_app_closed || exit 6
 if [[ -e "$installed_backup_path" ]]; then
   echo "保留的上一版本仍存在；请在确认可回退且验收完成后手动归档，拒绝覆盖备份。" >&2
   exit 6

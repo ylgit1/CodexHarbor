@@ -4,6 +4,21 @@ import Testing
 @Suite("Connection coordinator")
 @MainActor
 struct HarborConnectionCoordinatorTests {
+    @Test func localSelectionSurvivesNetworkChanges() throws {
+        let coordinator = HarborConnectionCoordinator()
+        #expect(coordinator.enqueue("a", restart: false, userInitiated: true))
+        coordinator.networkChanged(preservingLocalSelection: true)
+        let request = try #require(coordinator.takeNext())
+        let transaction = try #require(coordinator.begin(nodeID: "a", endpointSignature: "a1",
+            timeout: .seconds(30), source: .user, dependsOnNetwork: false))
+        coordinator.networkChanged(preservingLocalSelection: true)
+        #expect(coordinator.networkEpoch != transaction.networkEpoch)
+        #expect(coordinator.accepts(request))
+        #expect(coordinator.accepts(transaction, endpointSignature: "a1"))
+        coordinator.beginStop()
+        #expect(!coordinator.accepts(transaction, endpointSignature: "a1"))
+    }
+
     @Test func stopInvalidatesAlreadyDequeuedRequest() throws {
         let coordinator = HarborConnectionCoordinator()
         #expect(coordinator.enqueue("a", restart: false, userInitiated: true))

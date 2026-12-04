@@ -12,6 +12,7 @@ public struct HarborConnectionTransactionFence: Sendable {
         public let nodeID: String
         public let endpointSignature: String
         public let networkEpoch: UInt64
+        fileprivate let dependsOnNetwork: Bool
         public let source: Source
         public let startedAt: ContinuousClock.Instant
         public let deadline: ContinuousClock.Instant
@@ -23,12 +24,13 @@ public struct HarborConnectionTransactionFence: Sendable {
     public init() {}
 
     public mutating func begin(nodeID: String, endpointSignature: String,
-                               timeout: Duration, source: Source = .user) -> Transaction {
+                               timeout: Duration, source: Source = .user,
+                               dependsOnNetwork: Bool = true) -> Transaction {
         generation &+= 1
         let now = ContinuousClock.now
         let transaction = Transaction(id: UUID(), generation: generation,
                                       nodeID: nodeID, endpointSignature: endpointSignature,
-                                      networkEpoch: networkEpoch, source: source,
+                                      networkEpoch: networkEpoch, dependsOnNetwork: dependsOnNetwork, source: source,
                                       startedAt: now, deadline: now + timeout)
         current = transaction
         return transaction
@@ -36,7 +38,7 @@ public struct HarborConnectionTransactionFence: Sendable {
 
     public func accepts(_ transaction: Transaction, endpointSignature: String?,
                         now: ContinuousClock.Instant = .now) -> Bool {
-        current == transaction && networkEpoch == transaction.networkEpoch
+        current == transaction && (!transaction.dependsOnNetwork || networkEpoch == transaction.networkEpoch)
             && endpointSignature == transaction.endpointSignature && now < transaction.deadline
     }
 
@@ -45,9 +47,9 @@ public struct HarborConnectionTransactionFence: Sendable {
         current = nil
     }
 
-    public mutating func networkChanged() {
+    public mutating func networkChanged(preservingLocalSelection: Bool = false) {
         networkEpoch &+= 1
-        invalidate()
+        if !preservingLocalSelection || current?.dependsOnNetwork != false { invalidate() }
     }
 
     public mutating func finish(_ transaction: Transaction) {

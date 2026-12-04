@@ -22,7 +22,7 @@ rollback() {
 
   # Downgrading while the resident service owns a listener would strand
   # macOS or make the old app unable to stop the active engine.
-  if ! proxy_unload_quiescent_agent; then
+  if ! proxy_require_app_closed || ! proxy_runtime_quiescent; then
     echo "自动回滚暂缓：代理运行态未确认清空。已保留当前应用和上一版本。" >&2
     return 1
   fi

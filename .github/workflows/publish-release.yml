@@ -69,7 +69,7 @@ jobs:
           {
             printf '# Codex Harbor v%s\n\n' "$VERSION"
             git log -1 --format=%b
-            printf '\nThe Apple Silicon DMG includes Xray and Mihomo, uses Developer ID signing, and is notarized by Apple.\n'
+            printf '\nThe Apple Silicon DMG includes Mihomo, uses Developer ID signing, and is notarized by Apple.\n'
             printf '\nSource commit `%s`\n' "$GITHUB_SHA"
           } > "$RUNNER_TEMP/release-notes.md"
           gh release create "v${VERSION}" "dist/${ASSET_NAME}" dist/SHA256SUMS \

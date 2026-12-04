@@ -27,7 +27,7 @@ final class HarborPriorMihomoStage {
             throw HarborProxyError.invalid("临时代理入口仍被引用或无法确认")
         }
         if core.hasState {
-            try await core.recover(restartIfMissing: false)
+            try await core.prepareForRetirement()
             guard core.intendedPort == nil || core.intendedPort == record.stagingPort else {
                 throw HarborProxyError.invalid("临时代理端口与运行记录不一致")
             }

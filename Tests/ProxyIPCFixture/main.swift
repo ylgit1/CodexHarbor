@@ -19,6 +19,17 @@ struct FixtureMain {
         guard lstat(root.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
               info.st_uid == getuid(), (info.st_mode & 0o077) == 0 else { exit(64) }
         let label = args[2]
+        if args[1] == "application-session", args.count == 4 {
+            do {
+                let channel = try HarborProxySessionChannel.inheritedPipes()
+                let runtime = HarborProxyAgentRuntime(isolatedRoot: root, verification: { _ in false },
+                                                      applicationSession: true)
+                await runtime.serveApplicationSession(channel, peerPID: getppid())
+                return
+            } catch {
+                exit(2)
+            }
+        }
         if args[1] == "server", args.count == 4 {
             let runtime = HarborProxyAgentRuntime(isolatedRoot: root, verification: { _ in false })
             await runtime.start()
@@ -30,19 +41,6 @@ struct FixtureMain {
                 try? await Task.sleep(for: .seconds(3600))
                 withExtendedLifetime(listener) {}
                 withExtendedLifetime(delegate) {}
-            }
-        }
-        if args[1] == "refresh", args.count == 5,
-           ["gui/\(getuid())", "user/\(getuid())"].contains(args[4]) {
-            do {
-                let refreshed = try await HarborProxyLoginPolicy.refreshStaleHelper(
-                    target: args[4] + "/" + label, legacyPlist: root.appendingPathComponent("fixture.plist"),
-                    helper: root.appendingPathComponent("server"), root: root, mayReload: { true })
-                print(refreshed.rawValue)
-                exit(0)
-            } catch {
-                print(error.localizedDescription)
-                exit(2)
             }
         }
         guard args[1] == "client", args.count == 6, let port = Int(args[5]),

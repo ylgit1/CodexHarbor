@@ -49,36 +49,10 @@ proxy_runtime_quiescent() {
   return 0
 }
 
-# Only unload the exact user-level proxy job after verifying quiescence.
-# ChatGPT Bridge and the usage-card agent are intentionally untouched.
-proxy_unload_quiescent_agent() {
-  local domain="gui/$(id -u)" label="com.codexharbor.proxy-agent"
-  proxy_runtime_quiescent || return 1
-  if [[ -x "/Applications/Codex Harbor.app/Contents/Helpers/HarborProxyAgent" ]] ||
-      /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
-    if /usr/bin/pgrep -f '/Applications/Codex Harbor.app/Contents/MacOS/CodexHarbor$' >/dev/null; then
-      echo "请先正常退出已断开代理的主应用，避免部署过程中重新注册服务。" >&2
-      return 1
-    fi
-  fi
-  if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
-    # SMAppService owns modern registrations. bootout alone does not
-    # unregister them and may leave a stale background-item registration.
-    local legacy="$HOME/Library/LaunchAgents/$label.plist"
-    local job_info
-    job_info="$(/bin/launchctl print "$domain/$label")" || return 1
-    if [[ ! -f "$legacy" || -L "$legacy" ]] ||
-       ! printf '%s\n' "$job_info" | /usr/bin/sed -E 's/^[[:space:]]+//' |
-          /usr/bin/grep -Fxq "path = $legacy"; then
-      echo "后台服务由系统管理或来源无法确认。请在应用中断开代理并取消后台授权后再部署。" >&2
-      return 1
-    fi
-    proxy_runtime_quiescent || return 1
-    /bin/launchctl bootout "$domain/$label" || return 1
-  fi
-  proxy_runtime_quiescent || return 1
-  if /bin/launchctl print "$domain/$label" >/dev/null 2>&1; then
-    echo "独立代理服务未确认卸载，拒绝替换应用。" >&2
+# Both the installer and the rollback must replace a closed app bundle.
+proxy_require_app_closed() {
+  if /usr/bin/pgrep -f '/Applications/Codex Harbor.app/Contents/MacOS/CodexHarbor$' >/dev/null; then
+    echo "请先正常退出 Codex Harbor，再替换应用程序。" >&2
     return 1
   fi
   return 0

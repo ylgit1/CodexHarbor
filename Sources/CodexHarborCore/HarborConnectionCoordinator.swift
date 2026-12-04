@@ -55,11 +55,13 @@ public final class HarborConnectionCoordinator {
     }
 
     public func begin(nodeID: String, endpointSignature: String, timeout: Duration,
-                      source: HarborConnectionTransactionFence.Source) -> HarborConnectionTransactionFence.Transaction? {
+                      source: HarborConnectionTransactionFence.Source,
+                      dependsOnNetwork: Bool = true) -> HarborConnectionTransactionFence.Transaction? {
         guard !stopping, pending == nil, fence.current == nil,
               claimed == nil || (claimed?.nodeID == nodeID && claimed?.generation == requestGeneration && (claimed?.userInitiated != true || source == .user))
         else { return nil }
-        return fence.begin(nodeID: nodeID, endpointSignature: endpointSignature, timeout: timeout, source: source)
+        return fence.begin(nodeID: nodeID, endpointSignature: endpointSignature, timeout: timeout, source: source,
+                           dependsOnNetwork: dependsOnNetwork)
     }
 
     public func accepts(_ transaction: HarborConnectionTransactionFence.Transaction,
@@ -71,11 +73,13 @@ public final class HarborConnectionCoordinator {
         fence.finish(transaction)
     }
 
-    public func networkChanged() {
-        requestGeneration &+= 1
-        pending = nil
-        claimed = nil
-        fence.networkChanged()
+    public func networkChanged(preservingLocalSelection: Bool = false) {
+        if !preservingLocalSelection {
+            requestGeneration &+= 1
+            pending = nil
+            claimed = nil
+        }
+        fence.networkChanged(preservingLocalSelection: preservingLocalSelection)
     }
 
     public func beginStop() {

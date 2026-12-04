@@ -490,7 +490,7 @@ struct HarborMihomoResidentCoreTests {
         }
     }
 
-    @Test("Agent starts Mihomo with no nodes and selects an imported node without restarting")
+    @Test("An offline Agent starts, selects and restarts with safe background exit cleanup")
     func idleStartup() async throws {
         let fm = FileManager.default
         let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -503,8 +503,18 @@ struct HarborMihomoResidentCoreTests {
         let port = try #require(stride(from: 35000, through: 35990, by: 4).shuffled().first { port in
             (port...port + 2).allSatisfy { !HarborLoopbackTCP.isListening($0) }
         })
-        let agent = HarborProxyAgentRuntime(isolatedRoot: root, verification: { _ in true })
+        let restoring = AsyncStream<Void>.makeStream()
+        let restorePermission = AsyncStream<Void>.makeStream()
+        defer { restorePermission.continuation.finish() }
+        var restoreAttempts = 0
+        let agent = HarborProxyAgentRuntime(isolatedRoot: root, verification: { _ in true }, quitRestoration: {
+            restoreAttempts += 1
+            if restoreAttempts == 1 { throw CocoaError(.fileWriteNoPermission) }
+            restoring.continuation.yield(())
+            for await _ in restorePermission.stream {}
+        })
         await agent.start()
+        await agent.recoveryCycleForTesting(networkAvailable: false)
         let start = HarborProxyAgentRequest(.startMihomoResident(nodes: [], selectedID: nil,
             httpPort: port, controllerPort: port + 2, ruleMode: false, forcedDomains: [], localHostAddresses: [:]))
         let decoded = try JSONDecoder().decode(HarborProxyAgentRequest.self, from: JSONEncoder().encode(start))
@@ -526,11 +536,35 @@ struct HarborMihomoResidentCoreTests {
             #expect(selected.snapshot?.mihomoResident?.selectedID == added.id)
             #expect(selected.snapshot?.mihomoResident?.pid == pid)
 
-            let stopped = await agent.handle(.init(.stopMihomoResident), peerPID: getpid())
+            let rejectedSession = UUID()
+            let rejected = await agent.handle(.init(.finishApplicationQuit), peerPID: getpid(), sessionID: rejectedSession)
+            #expect(rejected.errorCode == "APPLICATION_QUIT_CLEANUP_FAILED")
+            #expect((port...port + 2).allSatisfy(HarborLoopbackTCP.isListening))
+            agent.clientDisconnected(rejectedSession)
+
+            let closingSession = UUID()
+            let cleanup = Task {
+                await agent.handle(.init(.finishApplicationQuit), peerPID: getpid(), sessionID: closingSession)
+            }
+            var entered = restoring.stream.makeAsyncIterator()
+            _ = await entered.next()
+            let pending = await agent.handle(.init(.inspect), peerPID: getpid())
+            #expect(pending.errorCode == "AGENT_FINISHING_QUIT")
+            #expect((port...port + 2).allSatisfy(HarborLoopbackTCP.isListening))
+            agent.clientDisconnected(closingSession)
+            restorePermission.continuation.finish()
+            let stopped = await cleanup.value
             #expect(stopped.errorCode == nil)
             #expect(stopped.snapshot?.mihomoResident == nil)
             #expect((port...port + 2).allSatisfy { !HarborLoopbackTCP.isListening($0) })
             #expect(HarborProxyLoginPolicy.isQuiescent(root: root))
+
+            let restarted = await agent.handle(decoded, peerPID: getpid(), sessionID: UUID())
+            #expect(restarted.errorCode == nil)
+            #expect(restarted.snapshot?.mihomoResident?.ready == true)
+            #expect(restarted.snapshot?.mihomoResident?.selectedID == nil)
+            let final = await agent.handle(.init(.stopMihomoResident), peerPID: getpid())
+            #expect(final.errorCode == nil)
             try fm.removeItem(at: root)
         } catch {
             _ = await agent.handle(.init(.stopMihomoResident), peerPID: getpid())

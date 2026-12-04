@@ -3,7 +3,8 @@ import Foundation
 
 package enum HarborProxyPrivateFile {
     package static func read(_ file: URL, limit: Int) throws -> Data {
-        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        // Opening a replaced file must not wait for a writer on a FIFO.
+        let fd = Darwin.open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw HarborProxyError.invalid("无法读取私有代理配置") }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }

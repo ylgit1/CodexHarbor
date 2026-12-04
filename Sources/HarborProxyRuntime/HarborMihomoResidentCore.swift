@@ -668,8 +668,7 @@ package final class HarborMihomoResidentCore {
     }
 
     private func launchMihomoProcess(_ child: Process, arguments: [String]) async throws -> HarborProcessIdentity {
-        // Old launchd registrations can still be Background. Give the data plane application
-        // scheduling without re-registering the helper or asking for new approval.
+        // Apply the application scheduling policy to the data plane.
         child.executableURL = URL(fileURLWithPath: "/usr/sbin/taskpolicy")
         child.arguments = ["-a", executable.path] + arguments
         try child.run()
@@ -855,7 +854,15 @@ package final class HarborMihomoResidentCore {
     /// Adopt an existing exact process identity. Only restart the same
     /// configuration when its previous process has gone and ports are free.
     /// Never discover or stop an unrelated process based on a port alone.
+    package func prepareForRetirement() async throws {
+        try await recover(restartIfMissing: false, preparingToStop: true)
+    }
+
     package func recover(restartIfMissing: Bool = true) async throws {
+        try await recover(restartIfMissing: restartIfMissing, preparingToStop: false)
+    }
+
+    private func recover(restartIfMissing: Bool, preparingToStop: Bool) async throws {
         guard !operationInProgress, hasState, snapshot == nil else { return }
         mutating = true
         defer { mutating = false }
@@ -910,6 +917,11 @@ package final class HarborMihomoResidentCore {
             }
         }
         journal = record
+        if preparingToStop {
+            if record.identity == nil { record.identity = try await findOrphan(record) }
+            journal = record
+            return
+        }
         // A crash within the same boot must still recover the running
         // connection. A new boot with explicit opt-out must not spawn it.
         if loginResumeSuppressed { return }

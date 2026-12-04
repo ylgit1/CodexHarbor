@@ -36,6 +36,9 @@ package final class HarborProxyAgentRuntime {
     private let isolatedVerification: (@MainActor (Int) async -> Bool)?
     private let isolatedSwitchVerification: (@MainActor (Int, UUID) async -> Bool)?
     private let isolatedSystemProxyRelease: (@MainActor (Int) -> Void)?
+    private let isolatedQuitRestoration: (@MainActor () async throws -> Void)?
+    private let applicationSession: Bool
+    private var runtimeLease: FileHandle?
     private var journalURL: URL { root.appendingPathComponent("proxy-agent-journal.json") }
     private var activeMarker: URL { root.appendingPathComponent("proxy-agent-active") }
 
@@ -44,16 +47,22 @@ package final class HarborProxyAgentRuntime {
         isolatedVerification = nil
         isolatedSwitchVerification = nil
         isolatedSystemProxyRelease = nil
+        isolatedQuitRestoration = nil
+        applicationSession = true
     }
 
     /// Tests use private temporary directories and never access the live runtime.
     init(isolatedRoot: URL, verification: @escaping @MainActor (Int) async -> Bool,
          switchVerification: (@MainActor (Int, UUID) async -> Bool)? = nil,
-         systemProxyRelease: (@MainActor (Int) -> Void)? = nil) {
+         systemProxyRelease: (@MainActor (Int) -> Void)? = nil,
+         quitRestoration: (@MainActor () async throws -> Void)? = nil,
+         applicationSession: Bool = false) {
         root = isolatedRoot
         isolatedVerification = verification
         isolatedSwitchVerification = switchVerification
         isolatedSystemProxyRelease = systemProxyRelease
+        isolatedQuitRestoration = quitRestoration
+        self.applicationSession = applicationSession
     }
 
     func recoveryCycleForTesting(networkAvailable: Bool? = nil) async {
@@ -90,7 +99,10 @@ package final class HarborProxyAgentRuntime {
     private var restartSuppressed = false
     private var idleSince: Date?
     private var quitWhenDisconnected = false
+    private var applicationQuitWork: Task<HarborProxyAgentReply, Never>?
+    private var quittingControllers: Set<UUID> = []
     private lazy var mihomoResident = HarborMihomoResidentCore(executable: executable(.mihomo), root: root)
+    private var mihomoStartedInSession = false
     private var mihomoRecoveryError: String?
     private var repairingDeadSystemProxy = false
     private var deadSystemProxyRetryAfter = ContinuousClock.now
@@ -116,12 +128,21 @@ package final class HarborProxyAgentRuntime {
     }
 
     package func start() async {
+        starting = true
+        startupError = nil
         defer { starting = false }
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             var info = stat()
             guard lstat(root.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
                   info.st_uid == getuid() else { throw Failure.invalidJournal }
+            if applicationSession {
+                guard let lease = try HarborProxyRuntimeLease.acquire(root: root) else {
+                    startupError = "RUNTIME_ALREADY_OWNED"
+                    return
+                }
+                runtimeLease = lease
+            }
             if fm.fileExists(atPath: journalURL.path) {
                 let data = try privateRead(journalURL, limit: 1_048_576)
                 journal = try JSONDecoder().decode(Journal.self, from: data)
@@ -148,9 +169,13 @@ package final class HarborProxyAgentRuntime {
             }
             if mihomoResident.hasState {
                 guard legacyRuntimeEmpty else { throw Failure.invalidJournal }
-                await recoverMihomoResident()
-                try persist()
-            } else if isolatedVerification != nil {
+                if applicationSession {
+                    try await mihomoResident.prepareForRetirement()
+                } else {
+                    await recoverMihomoResident()
+                    try persist()
+                }
+            } else if isolatedVerification != nil, !applicationSession {
                 journal.starts = journal.starts.filter { (0..<300).contains(Date.now.timeIntervalSince($0)) }
                 if !journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty {
                     journal.starts.append(.now)
@@ -172,6 +197,7 @@ package final class HarborProxyAgentRuntime {
             }
         } catch {
             startupError = "JOURNAL_RECOVERY_FAILED"
+            guard !applicationSession || runtimeLease != nil else { return }
             // Do not repeatedly relaunch a corrupt journal. Leave the
             // records intact for a deliberate recovery operation.
             if isolatedVerification != nil || !HarborSystemProxy.hasBackup {
@@ -208,13 +234,14 @@ package final class HarborProxyAgentRuntime {
 
     func clientDisconnected(_ id: UUID) {
         controllerLease.disconnect(id)
+        quittingControllers.remove(id)
         if catalogTransfer?.owner == id { catalogTransfer = nil }
         if quitWhenDisconnected, !hasLiveController, canQuitWhenIdle { exit(EXIT_SUCCESS) }
     }
     private var hasLiveController: Bool { controllerLease.liveCount() > 0 }
 
     private var canQuitWhenIdle: Bool {
-        !starting && !busy && !repairingDeadSystemProxy && startupError == nil &&
+        !starting && !busy && !repairingDeadSystemProxy && applicationQuitWork == nil && startupError == nil &&
             legacyRuntimeEmpty && children.isEmpty && catalogTransfer == nil &&
             !mihomoResident.hasState && !mihomoResident.operationInProgress &&
             HarborProxyLoginPolicy.isQuiescent(root: root) &&
@@ -253,6 +280,19 @@ package final class HarborProxyAgentRuntime {
         guard request.version == HarborProxyAgentConstants.protocolVersion else {
             return .init(errorCode: "PROTOCOL_VERSION_MISMATCH")
         }
+        if case .finishApplicationQuit = request.command {
+            guard let sessionID else { return .init(errorCode: "INVALID_REQUEST") }
+            clientConnected(sessionID)
+            quittingControllers.insert(sessionID)
+            let reply = await finishApplicationQuit()
+            if reply.errorCode == "LEGACY_RUNTIME_ACTIVE" {
+                quittingControllers.remove(sessionID)
+            }
+            return reply
+        }
+        if case .inspect = request.command, startupError == "RUNTIME_ALREADY_OWNED", !starting {
+            await start()
+        }
         guard !starting else { return .init(errorCode: "AGENT_STARTING") }
         if let sessionID { clientConnected(sessionID) }
         // Heartbeats require no disk I/O and are answered even while a
@@ -261,6 +301,7 @@ package final class HarborProxyAgentRuntime {
         // Resident Selector/Delay API calls do not need macOS route
         // refresh or the legacy candidate-health transaction.
         if case .inspect = request.command {
+            if applicationQuitWork != nil { return .init(errorCode: "AGENT_FINISHING_QUIT") }
             if let startupError { return .init(errorCode: startupError, snapshot: snapshot()) }
             return .init(snapshot: snapshot())
         }
@@ -273,6 +314,10 @@ package final class HarborProxyAgentRuntime {
             // after receiving the reply, and we recheck ownership before exit.
             quitWhenDisconnected = true
             return .init()
+        }
+        guard applicationQuitWork == nil,
+              sessionID.map({ !quittingControllers.contains($0) }) ?? true else {
+            return .init(errorCode: "AGENT_FINISHING_QUIT")
         }
         switch request.command {
         case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
@@ -303,7 +348,7 @@ package final class HarborProxyAgentRuntime {
         defer { busy = false }
         do {
             switch request.command {
-            case .inspect, .heartbeat, .quitWhenIdle: break
+            case .inspect, .heartbeat, .quitWhenIdle, .finishApplicationQuit: break
             case .beginCatalogTransfer, .appendCatalogTransfer, .finishCatalogTransfer, .abortCatalogTransfer:
                 throw Failure.invalidRecord
             case .startMihomoResident, .selectMihomoResident, .selectMihomoCompatibility, .updateMihomoResident,
@@ -353,6 +398,44 @@ package final class HarborProxyAgentRuntime {
         }
     }
 
+    /// The helper can finish cleanup after the GUI closes its control channel.
+    private func finishApplicationQuit() async -> HarborProxyAgentReply {
+        if let applicationQuitWork { return await applicationQuitWork.value }
+        let work = Task { [self] in
+            defer { applicationQuitWork = nil }
+            let deadline = ContinuousClock.now + .seconds(12)
+            while starting || busy || repairingDeadSystemProxy || mihomoResident.operationInProgress {
+                guard ContinuousClock.now < deadline else {
+                    return HarborProxyAgentReply(errorCode: "APPLICATION_QUIT_CLEANUP_BUSY")
+                }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard startupError == nil, legacyRuntimeEmpty else {
+                return HarborProxyAgentReply(errorCode: startupError ?? "LEGACY_RUNTIME_ACTIVE")
+            }
+            catalogTransfer = nil
+            do {
+                if let isolatedQuitRestoration {
+                    try await isolatedQuitRestoration()
+                } else if isolatedVerification == nil, HarborSystemProxy.hasBackup {
+                    try await HarborSystemProxy.restore()
+                }
+                if let port = mihomoResident.intendedPort, isolatedVerification == nil, systemReferences(port) {
+                    throw Failure.systemProxyReference
+                }
+                try await mihomoResident.stop()
+                mihomoRecoveryError = nil
+                try persist()
+                return HarborProxyAgentReply(snapshot: snapshot())
+            } catch {
+                NSLog("HarborProxy quit: background cleanup incomplete (%@)", String(reflecting: type(of: error)))
+                return HarborProxyAgentReply(errorCode: "APPLICATION_QUIT_CLEANUP_FAILED")
+            }
+        }
+        applicationQuitWork = work
+        return await work.value
+    }
+
     private func handleCatalogTransfer(_ command: HarborProxyAgentCommand, owner: UUID) async -> HarborProxyAgentReply {
         do {
             switch command {
@@ -398,9 +481,7 @@ package final class HarborProxyAgentRuntime {
                 guard !fm.fileExists(atPath: root.appendingPathComponent("active-process.json").path),
                       !fm.fileExists(atPath: root.appendingPathComponent("legacy-migration.json").path),
                       !systemReferences(port) else { throw Failure.invalidRecord }
-                // Write the existing launchd keep-alive marker before spawn.
-                // No system proxy change is performed by this RPC.
-                if !fm.fileExists(atPath: activeMarker.path) {
+                if !applicationSession, !fm.fileExists(atPath: activeMarker.path) {
                     try atomicWrite(Data("active".utf8), to: activeMarker)
                 }
                 do {
@@ -413,6 +494,7 @@ package final class HarborProxyAgentRuntime {
                     try? persist()
                     throw error
                 }
+                mihomoStartedInSession = true
                 mihomoRecoveryError = nil
                 try persist()
                 mihomoResident.scheduleAutomaticProbe()
@@ -460,6 +542,7 @@ package final class HarborProxyAgentRuntime {
                     throw Failure.systemProxyReference
                 }
                 try await mihomoResident.stop()
+                mihomoStartedInSession = false
                 mihomoRecoveryError = nil
                 try persist()
             default: throw Failure.invalidRecord
@@ -1025,7 +1108,7 @@ package final class HarborProxyAgentRuntime {
         let data = try JSONEncoder().encode(journal)
         guard data.count <= 1_048_576 else { throw Failure.persistenceFailed }
         let marker = activeMarker
-        let needsKeepAlive = !restartSuppressed &&
+        let needsKeepAlive = !applicationSession && !restartSuppressed &&
             (!journal.ports.isEmpty || !journal.engines.isEmpty || !(journal.pendingLaunches ?? [:]).isEmpty || mihomoResident.hasState || mihomoResident.operationInProgress)
         let hadMarker = fm.fileExists(atPath: marker.path)
         // Create the restart marker before the journal commit. After the
@@ -1211,7 +1294,7 @@ package final class HarborProxyAgentRuntime {
 
     private func repairDeadSystemProxy(port: Int?) async {
         guard !repairingDeadSystemProxy else { return }
-        if let port, HarborLoopbackTCP.isListening(port) || HarborLoopbackTCP.isListening(port + 1) {
+        if let port, HarborLoopbackTCP.isListening(port), HarborLoopbackTCP.isListening(port + 1) {
             return
         }
         if let isolatedSystemProxyRelease, let port {
@@ -1234,7 +1317,7 @@ package final class HarborProxyAgentRuntime {
 
     private func tick() async {
         if catalogTransfer?.expired() == true { catalogTransfer = nil }
-        guard !starting, !busy, !repairingDeadSystemProxy else { return }
+        guard !starting, !busy, !repairingDeadSystemProxy, applicationQuitWork == nil else { return }
         if startupError != nil {
             await repairDeadSystemProxy(port: nil)
             if isolatedVerification == nil, !HarborSystemProxy.currentUsesManagedListener {
@@ -1243,7 +1326,8 @@ package final class HarborProxyAgentRuntime {
             return
         }
         if mihomoResident.hasState || mihomoResident.operationInProgress {
-            guard !mihomoResident.operationInProgress else { return }
+            guard !mihomoResident.operationInProgress,
+                  !applicationSession || mihomoStartedInSession else { return }
             if mihomoResident.snapshot == nil {
                 if mihomoRecoveryError != "RESIDENT_RESTART_LIMIT" {
                     await recoverMihomoResident()
@@ -1265,6 +1349,7 @@ package final class HarborProxyAgentRuntime {
         busy = true
         defer { busy = false }
         if !hasLiveController && journal.ports.isEmpty && journal.engines.isEmpty && (journal.pendingLaunches ?? [:]).isEmpty {
+            guard !applicationSession else { return }
             if let idleSince, Date.now.timeIntervalSince(idleSince) >= 60 { exit(0) }
             if idleSince == nil { idleSince = .now }
             return

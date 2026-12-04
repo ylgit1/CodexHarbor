@@ -663,7 +663,16 @@ struct HarborProxyWorkspaceView: View {
                     else { Task { await proxy.retryConfigurationLoad() } }
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.orange, prominence: .secondary))
-                Button("后台运行权限") { proxy.openLoginItemSettings() }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+        } else if let message = proxy.runtimeStartupError {
+            HStack(spacing: 10) {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(HarborColors.orange)
+                Spacer(minLength: 8)
+                Button("重试启动") { Task { await proxy.retryConfigurationLoad() } }
                     .buttonStyle(HarborActionButtonStyle(tint: HarborColors.orange, prominence: .secondary))
             }
             .padding(.horizontal, 10)
@@ -724,7 +733,7 @@ struct HarborProxyWorkspaceView: View {
     /// while an overlapping duplicate click is still finishing its queue.
     private var visibleSwitchingNodeID: String? {
         guard let id = proxy.switchingNodeID else { return nil }
-        return proxy.running && proxy.healthy && proxy.activeNodeID == id ? nil : id
+        return proxy.running && proxy.proxyRouteReady && proxy.activeNodeID == id ? nil : id
     }
 
     /// The header represents what is *actually* active, not a saved selection.
@@ -733,7 +742,8 @@ struct HarborProxyWorkspaceView: View {
         if proxy.requiresRecovery { return HarborColors.red }
         if visibleSwitchingNodeID != nil { return HarborColors.orange }
         if proxy.mihomoWaitingForNode { return HarborColors.blue }
-        if proxy.running && !proxy.healthy { return HarborColors.orange }
+        if proxy.connectionPhase == .offline { return HarborColors.orange }
+        if proxy.running && !proxy.proxyRouteReady { return HarborColors.orange }
         if proxy.running && proxy.activeNodeID != nil && proxy.systemManaged { return HarborColors.green }
         if proxy.running { return HarborColors.blue }
         if proxy.busy { return HarborColors.orange }
@@ -759,8 +769,8 @@ struct HarborProxyWorkspaceView: View {
         if !proxy.configurationLoaded {
             return proxy.configurationLoadError == nil ? "正在读取代理配置…" : "代理配置暂不可读取"
         }
-        if proxy.connectionPhase == .offline { return "网络离线 · 暂停恢复" }
-        if proxy.connectionPhase == .recovering { return "正在恢复当前节点" }
+        if proxy.connectionPhase == .offline { return proxy.status }
+        if proxy.connectionPhase == .recovering { return proxy.status }
         if proxy.connectionPhase == .stopping { return "正在停止并回收代理资源" }
         if proxy.connectionPhase == .failed { return proxy.running ? proxy.status : proxy.detail }
         if let id = visibleSwitchingNodeID {
@@ -772,13 +782,12 @@ struct HarborProxyWorkspaceView: View {
         if proxy.connectionPhase == .preparing { return "正在启动 Mihomo…" }
         if checkingNewConnection { return "正在验证连接" }
         if proxy.running && !proxy.healthy && proxy.detail.hasPrefix("当前代理不可用") { return proxy.detail }
-        if proxy.running && proxy.activeNodeID == HarborIndependentWARP.nodeID,
-           !proxy.healthy {
-            return "WARP 出口验证未通过 · " + proxy.detail
-        }
         if proxy.automaticSelected && proxy.automaticCandidateCount == 0 { return "自动组暂时没有可用候选" }
+        if proxy.mihomoSelectionReady {
+            return proxy.systemManaged ? "已选中 · 系统代理" : "已选中 · 本地代理就绪"
+        }
         if proxy.running && !proxy.healthy {
-            return proxy.residentConnectivitySummary ?? "代理出网待确认"
+            return proxy.status
         }
         if proxy.running && proxy.activeNodeID != nil && proxy.systemManaged {
             return "已连接 · 系统代理"
@@ -1524,9 +1533,9 @@ struct HarborProxyWorkspaceView: View {
     @ViewBuilder
     private func useButton(_ node: HarborProxyNode) -> some View {
         if proxy.activeNodeID == node.id && proxy.running {
-            Text(proxy.healthy ? "使用中" : (proxy.checkingConnectivity ? "检测中" : "未通过"))
+            Text(proxy.proxyRouteReady ? "使用中" : (proxy.checkingConnectivity ? "检测中" : "待确认"))
                 .font(.system(size: 9.5, weight: .semibold))
-                .foregroundStyle(proxy.healthy ? HarborColors.green : HarborColors.orange)
+                .foregroundStyle(proxy.proxyRouteReady ? HarborColors.green : HarborColors.orange)
                 .frame(width: 44, height: 29)
                 .accessibilityLabel("当前节点：\(node.displayName)")
         } else {
@@ -1703,7 +1712,7 @@ struct HarborProxyWorkspaceView: View {
 
     private func row(_ node: HarborProxyNode, compact: Bool, showRegion: Bool) -> some View {
         let active = proxy.activeNodeID == node.id && proxy.running
-        let connected = active && proxy.healthy
+        let connected = active && proxy.proxyRouteReady
         let probe = isVPNGateCandidate(node) ? displayedProbeResults[node.id] : proxy.probeResults[node.id]
         let delay = probe?.milliseconds
         let connecting = visibleSwitchingNodeID == node.id
@@ -1878,7 +1887,7 @@ struct HarborProxyWorkspaceView: View {
 
     private func gridCard(_ node: HarborProxyNode) -> some View {
         let active = proxy.activeNodeID == node.id && proxy.running
-        let connected = active && proxy.healthy
+        let connected = active && proxy.proxyRouteReady
         let connecting = visibleSwitchingNodeID == node.id
         let probe = isVPNGateCandidate(node) ? displayedProbeResults[node.id] : proxy.probeResults[node.id]
         let delay = probe?.milliseconds
@@ -1912,7 +1921,7 @@ struct HarborProxyWorkspaceView: View {
                         }
                         Spacer(minLength: 3)
                         if connected {
-                            Text("已连接")
+                            Text(proxy.mihomoSelectionReady ? "已选中" : "已连接")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(HarborColors.green)
                                 .padding(.horizontal, 6)

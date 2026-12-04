@@ -3,6 +3,16 @@ import Testing
 @testable import CodexHarborCore
 
 struct HarborProxyAgentTransportTests {
+    @Test("App-owned control sends a full-size request through inherited pipes")
+    @MainActor
+    func applicationSessionPipe() async throws {
+        let process = try HarborProxySessionProcess(executable: URL(fileURLWithPath: "/bin/cat"), arguments: []) {}
+        defer { process.close() }
+        let data = Data(repeating: 0x41, count: HarborProxyAgentConstants.messageLimit)
+        let reply = try await process.send(data, timeout: .seconds(5))
+        #expect(reply == data)
+    }
+
     private final class RejectingDelegate: NSObject, NSXPCListenerDelegate {
         func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
             false

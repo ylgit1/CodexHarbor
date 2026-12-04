@@ -22,7 +22,7 @@ struct HarborProxySettingsSheet: View {
         case connection = "连接"
         case routing = "分流"
         case tests = "订阅与测速"
-        case background = "后台服务"
+        case startup = "应用启动"
         case diagnostics = "连接诊断"
         case warp = "WARP 工具"
 
@@ -33,7 +33,7 @@ struct HarborProxySettingsSheet: View {
             case .connection: "network"
             case .routing: "point.topleft.down.to.point.bottomright.curvepath"
             case .tests: "speedometer"
-            case .background: "power"
+            case .startup: "power"
             case .diagnostics: "stethoscope"
             case .warp: "bolt.horizontal.circle"
             }
@@ -88,7 +88,7 @@ struct HarborProxySettingsSheet: View {
             forcedDomains = proxy.forcedProxyDomains.joined(separator: "\n")
             directDomains = proxy.directProxyDomains.joined(separator: "\n")
             ordinaryTarget = proxy.ordinaryProbeTarget.absoluteString
-            proxy.refreshLoginServiceStatus()
+            proxy.refreshGUILoginStatus()
         }
     }
 
@@ -127,7 +127,7 @@ struct HarborProxySettingsSheet: View {
         case .connection: connectionSettings
         case .routing: routingSettings
         case .tests: probeSettings
-        case .background: backgroundSettings
+        case .startup: startupSettings
         case .diagnostics: connectionDiagnostics
         case .warp: warpTools
         }
@@ -273,17 +273,9 @@ struct HarborProxySettingsSheet: View {
         .disabled(!proxy.configurationLoaded)
     }
 
-    private var backgroundSettings: some View {
+    private var startupSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsGroup {
-                settingRow("代理后台服务", detail: proxy.loginServiceDescription) {
-                    action(proxy.loginServiceEnabled ? "取消授权" : "授权") {
-                        Task { await proxy.configureLoginService(!proxy.loginServiceEnabled) }
-                    }
-                    .disabled(!proxy.canChangeLoginService)
-                    action("系统设置", run: proxy.openLoginItemSettings)
-                }
-                Divider()
                 settingRow("登录时打开主界面") {
                     Toggle("登录时打开主界面", isOn: Binding(
                         get: { proxy.guiLoginEnabled },
@@ -291,7 +283,7 @@ struct HarborProxySettingsSheet: View {
                     ))
                     .toggleStyle(.switch)
                     .labelsHidden()
-                    .disabled(proxy.loginServiceChanging)
+                    .disabled(proxy.guiLoginChanging)
                 }
                 Divider()
                 settingRow("启动时恢复上次的普通节点", detail: "手动断开后，下次启动等待选点。") {

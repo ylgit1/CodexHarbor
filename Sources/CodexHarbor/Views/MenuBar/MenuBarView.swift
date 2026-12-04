@@ -146,9 +146,10 @@ struct MenuBarView: View {
 
     private var proxyMenuTitle: String {
         if proxy.requiresRecovery { return "网络代理 · 待恢复" }
+        if proxy.connectionPhase == .offline { return "网络代理 · 离线" }
         if proxy.mihomoWaitingForNode { return "网络代理 · 待选节点" }
         if proxy.running && proxy.checkingConnectivity { return "网络代理 · 检测中" }
-        if proxy.running && !proxy.healthy { return "网络代理 · 异常" }
+        if proxy.running && !proxy.proxyRouteReady { return "网络代理 · 状态待确认" }
         return proxy.running ? "网络代理 · 已开启" : "网络代理 · 已关闭"
     }
 

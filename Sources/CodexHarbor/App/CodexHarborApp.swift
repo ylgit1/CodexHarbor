@@ -7,7 +7,7 @@ import SwiftUI
 @MainActor
 final class HarborApplicationDelegate: NSObject, NSApplicationDelegate {
     static weak var mainWindow: NSWindow?
-    private var terminationInProgress = false
+    private let applicationQuit = HarborProxyApplicationQuit()
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         guard !hasVisibleWindows, let window = Self.mainWindow else { return true }
@@ -16,22 +16,14 @@ final class HarborApplicationDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if terminationInProgress { return .terminateLater }
-        terminationInProgress = true
-        Task { @MainActor in
-            let proxy = HarborProxyManager.shared
-            guard await proxy.prepareForApplicationQuit() else {
-                terminationInProgress = false
-                sender.reply(toApplicationShouldTerminate: false)
-                let alert = NSAlert()
-                alert.messageText = "代理尚未断开"
-                alert.informativeText = proxy.detail
-                alert.addButton(withTitle: "好")
-                if let window = sender.keyWindow { alert.beginSheetModal(for: window, completionHandler: nil) }
-                else { _ = alert.runModal() }
-                return
+        let proxy = HarborProxyManager.shared
+        proxy.beginApplicationQuit()
+        applicationQuit.begin {
+            await proxy.prepareForApplicationQuit()
+        } reply: { timedOut in
+            if timedOut {
+                NSLog("HarborProxy quit: deadline reached; allowing application termination")
             }
-            await proxy.flushConfigurationBeforeQuit()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -39,7 +31,7 @@ final class HarborApplicationDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         // Another idempotent trigger when the app has no initial window.
-        HarborProxyManager.shared.refreshLoginServiceStatus()
+        HarborProxyManager.shared.refreshGUILoginStatus()
         Task { await HarborProxyManager.shared.bootstrap() }
     }
 

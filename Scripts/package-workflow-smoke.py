@@ -3,6 +3,7 @@
 
 import hashlib
 import importlib.util
+import os
 from pathlib import Path
 import plistlib
 import sys
@@ -104,7 +105,8 @@ class PackagingWorkflowTests(unittest.TestCase):
                     return "verified local image"
                 self.fail(f"unexpected command: {args}")
 
-            with patch.object(publisher, "ROOT", root), patch.object(publisher, "command", side_effect=run), \
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), \
+                    patch.object(publisher, "ROOT", root), patch.object(publisher, "command", side_effect=run), \
                     patch.object(publisher, "get_local_source", return_value=("1" * 40, "2" * 40)), \
                     patch.object(publisher, "read_token", return_value="fixture token"), \
                     patch.object(publisher, "publish_github", side_effect=ship), \

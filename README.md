@@ -23,9 +23,15 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [v0.1.43 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.43/Codex-Harbor-v0.1.43-local-arm64.dmg)
-- [v0.1.43 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.43)
-- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.43/SHA256SUMS)
+- [v0.1.44 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.44/Codex-Harbor-v0.1.44-local-arm64.dmg)
+- [v0.1.44 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.44)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.44/SHA256SUMS)
+
+**v0.1.44 更新**
+
+普通订阅的批量测速按地址和端口去重。「当前列表」测速覆盖当前筛选结果的所有分页，「全部」测速覆盖整个分组。VPN Gate 先过滤机房和不兼容配置，再按官方总分选出最多 30 个候选。点击「测速」后按实际延迟排序。
+
+本机部署复用已核对的构建与签名包，升级只保留一份上一版应用。GitHub 和 Gitee 发行版使用同一份本机 DMG。
 
 **v0.1.43 更新**
 
@@ -187,8 +193,9 @@ Mihomo 随应用启动。升级时先恢复 Harbor 接管的系统代理，再�
 HTTP/SOCKS5。普通订阅默认每 24 小时更新，支持读取订阅服务返回的流量与到期时间。
 测速期间可以更新订阅，Provider 热更新保留当前节点和配置未变的测速结果。
 普通节点使用可配置的 HTTPS 目标和 Mihomo 延迟接口，默认并发 12、超时 5 秒。
-VPN Gate 重新筛选只更新名单和节点分类。名单保留全部志愿与家宽候选，包含尚未测速和测速未通过的地址。
-点击「测速」时，通过所选路线对整个 VPN Gate 订阅分批测速。默认并发 2，首次请求超时可在设置中调整。
+普通订阅批量测速按地址和端口去重，「当前列表」包含当前筛选结果的所有分页。
+VPN Gate 重新筛选只更新名单和节点分类。过滤机房和当前路线不兼容的配置，按官方总分选出最多 30 个不同地址。
+点击「测速」时，通过所选路线对这批候选分批测速。默认并发 2，首次请求超时可在设置中调整。
 测速记录冷启动、同一隧道后续 HTTPS 请求的延迟中位数、成功样本数和失败原因。主目标异常时验证独立备用目标。
 列表按所选路线最后一次测得的延迟从低到高显示，无延迟结果的地址排在后面。结果保存在本机，重新打开后仍可查看。
 下载测速最多传输 4 MiB，按实际传输时间计算速度。慢线路超时前若取得至少 256 KiB，会标明部分样本。
@@ -448,12 +455,21 @@ Transport Installer 当前同时包含 Apple Silicon（arm64）与 Intel（x86_6
 
 ## GitHub / Gitee 双平台发布
 
-- 新版本统一使用 `vX.Y.Z` 标签，在 GitHub 和 Gitee 发布为正式发行版。GitHub 发行版发布后，从本机运行 `python3 Scripts/publish-gitee-release.py --tag v0.1.42`，把标签换成当次版本。
-- GitHub Actions 自动打包使用 `.github/workflows/publish-release.yml`。ARM64 包须用 Developer ID Application 签名，并通过代理助手自检、Apple 公证、装订和 Gatekeeper 检查。自动打包需要配置 `MACOS_CERTIFICATE_P12_BASE64`、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_NOTARY_APPLE_ID`、`MACOS_NOTARY_TEAM_ID` 和 `MACOS_NOTARY_APP_PASSWORD`。
-- 使用本机证书签名的 DMG 时，采用 `Codex-Harbor-vX.Y.Z-local-arm64.dmg` 文件名，并在发行说明中注明签名和公证状态。公开版本标签同样使用 `vX.Y.Z`。
-- 首次使用时创建带 `projects` 权限的私人令牌，再运行 `python3 Scripts/publish-gitee-release.py --configure`，在本机密码框输入并保存到钥匙串。以后会自动读取，缺少令牌时会提示配置。[创建 Gitee 私人令牌](https://gitee.com/profile/personal_access_tokens)
-- 脚本优先使用 `dist` 中与 GitHub 发行版校验值一致的本机安装包，其他位置用 `--assets-dir` 指定。所需文件也可从 GitHub 发行版下载到本机校验。
-- 核对 DMG 哈希、签名、版本和源码提交后，脚本会同步 Gitee 标签并上传发行版附件，再核对附件大小、下载地址和校验清单。公证包另有 Apple 公证检查。中断后可用同一条命令重试，已有附件会核对后继续。
+在干净的 `vX.Y.Z` 标签上用现有固定证书生成一份安装包，然后从本机并行发布到 GitHub 和 Gitee：
+
+```bash
+./Scripts/build-app.sh fast --no-install
+./Scripts/create-dmg.sh
+./Scripts/publish-release.sh --tag vX.Y.Z
+```
+
+发布入口查找 `dist/vX.Y.Z` 和 `dist`。其他位置可用 `--assets-dir` 或 `--asset` 指定。本机文件是发布输入，缺失时会提示准备安装包。脚本从标签核对源码，复用同一 SHA-256 对应的验包记录，并核对远端附件及校验清单。同一命令可以补传缺失附件。单独补发 Gitee 时，运行 `python3 Scripts/publish-gitee-release.py --tag vX.Y.Z`。
+
+本机证书签名的发行包使用 `Codex-Harbor-vX.Y.Z-local-arm64.dmg` 文件名，发行说明注明签名与公证状态。两个平台都使用正式版标签。
+
+Gitee 发布令牌从本机钥匙串读取。首次配置时创建带 `projects` 权限的私人令牌，运行 `python3 Scripts/publish-gitee-release.py --configure` 并在本机密码框录入。[创建 Gitee 私人令牌](https://gitee.com/profile/personal_access_tokens)
+
+GitHub Actions 的公证发布仍使用 `.github/workflows/publish-release.yml`。它要求 Developer ID 签名及公证凭据，并核对装订后的最终 DMG。
 
 ## 下载与安装
 
@@ -565,38 +581,36 @@ GitHub Actions 的 macOS 工作流会运行测试、Release 打包，并创建�
 ./Scripts/restart-installed-app.sh
 ```
 
-安装脚本默认不强制退出正在使用的 App。构建号按 Git 提交数量生成，并在 Info.plist 写入提交哈希；开发构建使用最近可达的版本号与 `dev-提交号` 镜像名，正式发布镜像只在干净工作区且精确打在 `vX.Y.Z` 标签上生成。
+### 本机部署
 
-### 构建 Release App
-
-快速 Release 编译并安装：
+本机默认入口：
 
 ```bash
-./Scripts/build-app.sh fast
+./Scripts/deploy-latest.sh
 ```
 
-完整优化编译：
+脚本先检查安装目录和签名，再复用与当前源码、工具链及输出匹配的 Release 构建。已签名应用仍匹配时直接复用。安装副本验签后原子替换 `/Applications/Codex Harbor.app`。每次成功替换后，用刚换下且通过验证的 App 更新唯一的回滚备份 `/Applications/.Codex Harbor.previous.app`，再清理较早的安装备份。当前应用和代理继续运行，退出后手动打开新版。ChatGPT 接入服务可在需要时单独验证。
+
+安装已有签名应用可直接传入路径：
 
 ```bash
-./Scripts/build-app.sh full
+./Scripts/deploy-latest.sh "/path/to/Codex Harbor.app"
 ```
 
-仅生成 Release App，不替换 `/Applications`，适用于 Coding Task 或 CI 风格验证：
+### 构建与打包
+
+`./Scripts/build-app.sh fast` 使用同一套本机安装流程。`full` 选择完整优化模式。`package-only` 复用已核对的 Release 二进制，输入变化时由 `fast` 更新编译产物。
+
+仅准备应用与分发包：
 
 ```bash
 ./Scripts/build-app.sh fast --no-install
-```
-
-验证实际分发镜像（未打版本标签或工作区有改动时，镜像名使用 `dev-<提交>`，避免误作正式版本）：
-
-```bash
 ./Scripts/create-dmg.sh
-./Scripts/verify-dmg.sh "$(./Scripts/create-dmg.sh --print-path)"
 ```
 
-正式发布前还需在独立测试用户中：从 DMG 拖入安装、首次启动、连接已知可用节点、切换节点、退出应用，并确认 macOS 系统代理恢复到原值。当前 CI 对节点切换与恢复只覆盖策略测试，不声称完成了真实系统代理端到端测试。
+制作 DMG 时会检查镜像、安装副本签名、版本、源码提交及代理助手。成品位于 `dist`。工作区有改动时，镜像名带 `dev-<提交>`。使用 `./Scripts/create-dmg.sh --print-path` 可读取包路径。
 
-手动制作正式安装包时，使用 Developer ID Application，在干净且精确打上 `vX.Y.Z` 标签的提交上显式指定同一签名身份构建。公证凭据提前配置到 `notarytool`；对外发布前必须通过公证：
+如果准备公证包，在干净且精确打上 `vX.Y.Z` 标签的提交上使用 Developer ID Application 和已配置的 `notarytool` 凭据：
 
 ```bash
 CODEX_HARBOR_SIGN_IDENTITY="Developer ID Application: <名称>" ./Scripts/build-app.sh full --no-install
@@ -604,39 +618,7 @@ CODEX_HARBOR_SIGN_IDENTITY="Developer ID Application: <名称>" ./Scripts/build-
 CODEX_HARBOR_SIGN_IDENTITY="Developer ID Application: <名称>" ./Scripts/notarize-dmg.sh "$(./Scripts/create-dmg.sh --print-path)" "your-notarytool-profile"
 ```
 
-仅发布公证并装订后的最终 DMG，按最后输出重新生成 SHA-256 清单；不要把证书、私钥或公证密码提交到仓库。自动更新仍需在正式签名稳定后另行设计。
-
-复用已有 Release 二进制，只重新打包：
-
-```bash
-./Scripts/build-app.sh package-only
-```
-
-产物：
-
-```text
-dist/Codex Harbor.app
-```
-
-默认安装脚本包含：
-
-1. 防止重复构建的进程锁
-2. Release 编译
-3. Staging App 组装
-4. 使用可用的固定证书签名；没有证书时退回 ad-hoc 签名
-5. Info.plist / 签名静态校验
-6. 安全替换 `/Applications/Codex Harbor.app`
-7. 暂存上一版本
-8. Agent 重载
-9. `/health` 与 MCP Catalog 校验
-10. 失败时自动恢复上一版本
-
-安装后的验证状态写入：
-
-```text
-/tmp/codexharbor-install-verify.status
-/tmp/codexharbor-install-verify.log
-```
+公证包的发布校验以装订后 DMG 的 SHA-256 为准。证书、私钥与公证凭据应保留在本机或安全备份中。
 
 ## MCP 兼容性
 

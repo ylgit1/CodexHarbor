@@ -7,8 +7,7 @@ distribution_root="$project_root/dist"
 app_path="$distribution_root/Codex Harbor.app"
 staging_app_path="$distribution_root/.Codex Harbor.staging.app"
 installed_app_path="/Applications/Codex Harbor.app"
-installed_staging_path="/Applications/.Codex Harbor.staging.app"
-installed_backup_path="/Applications/.Codex Harbor.previous.app"
+state_dir="$build_root/harbor-packaging"
 lock_dir="$build_root/build-app.lock"
 lock_pid_file="$lock_dir/pid"
 
@@ -34,6 +33,16 @@ if [[ "${CODEX_HARBOR_REQUIRE_DEVELOPER_ID:-0}" == 1 &&
       "${CODEX_HARBOR_SIGN_IDENTITY:-}" != "Developer ID Application:"* ]]; then
   echo "正式发布需要显式配置 Developer ID Application 证书；拒绝临时或本地签名。" >&2
   exit 6
+fi
+case "$mode" in
+  fast|full|package-only) ;;
+  *)
+    echo "用法：$0 [fast|full|package-only] [--no-install [--prepare-signing-transition]]" >&2
+    exit 2
+    ;;
+esac
+if [[ "$install_app" == true ]]; then
+  python3 "$project_root/Scripts/install-app.py" --preflight
 fi
 # Avoid overloading smaller Macs; keep an explicit override for CI.
 cpu_count="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -202,39 +211,91 @@ else
     echo "应用与代理助手需要使用相同的持久签名。" >&2
     exit 6
   fi
-  echo "==> 警告：没有有效的持久代码签名身份，仅允许生成开发包，代理助手需要持久签名。" >&2
+  echo "==> 临时签名仅用于开发构建，代理助手需要持久签名。" >&2
   echo "    更新 Agent 后，macOS 可能要求重新开启辅助功能和屏幕录制授权。" >&2
   echo "    免费方案：用钥匙串访问 → 证书助理创建「Codex Harbor Local Code Signing」自签名代码签名证书。" >&2
   echo "    或者登录 Xcode 的免费 Apple Account / Personal Team 创建开发证书。" >&2
 fi
-case "$mode" in
-  fast)
-    echo "==> Release 快速编译（关闭 WMO，jobs=$jobs）"
-    env \
-      CLANG_MODULE_CACHE_PATH="$build_root/clang-module-cache" \
-      SWIFTPM_MODULECACHE_OVERRIDE="$build_root/swift-module-cache" \
-      swift build --disable-sandbox -c release --jobs "$jobs" \
-        -Xswiftc -no-whole-module-optimization
-    ;;
-  full)
-    echo "==> Release 完整优化编译（WMO，jobs=$jobs）"
-    env \
-      CLANG_MODULE_CACHE_PATH="$build_root/clang-module-cache" \
-      SWIFTPM_MODULECACHE_OVERRIDE="$build_root/swift-module-cache" \
-      swift build --disable-sandbox -c release --jobs "$jobs"
-    ;;
-  package-only)
-    if [[ ! -x "$build_root/release/CodexHarbor" || ! -x "$build_root/release/HarborChatGPTAgent" || ! -x "$build_root/release/HarborUsageCardAgent" || ! -x "$build_root/release/HarborProxyAgent" ]]; then
-      echo "缺少 Release 可执行文件，不能仅打包。请先运行：Scripts/build-app.sh fast" >&2
-      exit 4
-    fi
-    echo "==> 跳过编译，直接打包现有 Release 产物"
-    ;;
-  *)
-    echo "用法：$0 [fast|full|package-only] [--no-install [--prepare-signing-transition]]" >&2
-    exit 2
-    ;;
-esac
+
+digest_inputs() { python3 "$project_root/Scripts/package-digest.py" "$@"; }
+hash_lines() { printf '%s\n' "$@" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'; }
+save_receipt() {
+  local destination="$1" pending
+  pending="$(/usr/bin/mktemp "$destination.XXXXXXXX")"
+  shift
+  printf '%s\n' "$*" > "$pending"
+  /bin/mv -f "$pending" "$destination"
+}
+
+mkdir -p "$state_dir"
+host_arch="$(uname -m)"
+source_paths=("$project_root/Package.swift" "$project_root/Package.resolved" "$project_root/Sources"
+              "$project_root/Tests/ProxySelfTest" "$project_root/Tests/ProxyIPCFixture" "$project_root/Tests/ProxyTestSupport")
+source_digest="$(digest_inputs "${source_paths[@]}")"
+build_key="$(hash_lines "$source_digest" "$(command -v swift)" "$(swift --version 2>&1)" \
+  "$(/usr/bin/xcrun --show-sdk-path)" "$(/usr/bin/xcrun --show-sdk-version)" "$host_arch" "${SWIFT_EXEC:-}")"
+resource_bundle="$build_root/release/CodexHarbor_CodexHarbor.bundle"
+release_files=("$build_root/release/CodexHarbor" "$build_root/release/HarborChatGPTAgent"
+               "$build_root/release/HarborUsageCardAgent" "$build_root/release/HarborProxyAgent" "$resource_bundle")
+compilation_receipt="$state_dir/release"
+cached_mode=""
+cached_key=""
+cached_digest=""
+if [[ -f "$compilation_receipt" ]]; then
+  read -r cached_mode cached_key cached_digest < "$compilation_receipt" || true
+fi
+output_digest=""
+if [[ "$cached_key" == "$build_key" &&
+      ( "$cached_mode" == fast || "$cached_mode" == full ) &&
+      ( "$mode" == "$cached_mode" || "$mode" == package-only ) ]]; then
+  output_digest="$(digest_inputs "${release_files[@]}" 2>/dev/null)" || output_digest=""
+fi
+if [[ -n "$output_digest" && "$output_digest" == "$cached_digest" ]]; then
+  echo "==> 已核对 Release 产物，复用本次源码的编译结果"
+else
+  if [[ "$mode" == package-only ]]; then
+    echo "现有 Release 产物与本次源码或工具链不匹配。请使用 fast 重新构建。" >&2
+    exit 4
+  fi
+  build_flags=()
+  if [[ "$mode" == fast ]]; then build_flags=(-Xswiftc -no-whole-module-optimization); fi
+  echo "==> Release 编译（$mode，jobs=$jobs）"
+  env \
+    CLANG_MODULE_CACHE_PATH="$build_root/clang-module-cache" \
+    SWIFTPM_MODULECACHE_OVERRIDE="$build_root/swift-module-cache" \
+    swift build --disable-sandbox -c release --jobs "$jobs" "${build_flags[@]}"
+  if [[ "$(digest_inputs "${source_paths[@]}")" != "$source_digest" ]]; then
+    echo "编译期间源码已变化，请重新构建。" >&2
+    exit 4
+  fi
+  output_digest="$(digest_inputs "${release_files[@]}")"
+  save_receipt "$compilation_receipt" "$mode" "$build_key" "$output_digest"
+fi
+
+build_number="$(git -C "$project_root" rev-list --count HEAD 2>/dev/null || echo 13)"
+build_commit="$(git -C "$project_root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+if [[ -n "$(git -C "$project_root" status --porcelain 2>/dev/null)" ]]; then
+  build_commit="${build_commit}-dirty"
+fi
+release_tag="$(git -C "$project_root" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
+package_inputs=("$project_root/Scripts/build-app.sh" "$project_root/Resources/Info.plist"
+                "$project_root/Resources/AppIcon.icns" "$project_root/Resources/GeoData"
+                "$project_root/Resources/Mihomo/$host_arch" "$project_root/Resources/Mihomo/LICENSE"
+                "$project_root/Resources/Mihomo/README.md" "$project_root/Resources/Yams")
+if [[ -d "$project_root/Resources/Dashboard" ]]; then package_inputs+=("$project_root/Resources/Dashboard"); fi
+resource_digest="$(digest_inputs "${package_inputs[@]}")"
+package_key="$(hash_lines "$output_digest" "$resource_digest" "$sign_identity" "$sign_authority" \
+  "$build_number" "$build_commit" "$release_tag")"
+package_receipt="$state_dir/app"
+if [[ -f "$package_receipt" && -d "$app_path" ]]; then
+  read -r packaged_key packaged_digest < "$package_receipt" || true
+  if [[ "${packaged_key:-}" == "$package_key" && -n "${packaged_digest:-}" &&
+        "$(digest_inputs "$app_path")" == "$packaged_digest" ]]; then
+    echo "==> 已核对签名应用，复用：$app_path"
+    if [[ "$install_app" == true ]]; then python3 "$project_root/Scripts/install-app.py" "$app_path"; fi
+    exit 0
+  fi
+fi
 
 rm -rf "$staging_app_path"
 mkdir -p "$staging_app_path/Contents/MacOS" "$staging_app_path/Contents/Helpers" "$staging_app_path/Contents/Resources"
@@ -243,27 +304,17 @@ cp "$build_root/release/HarborChatGPTAgent" "$staging_app_path/Contents/Helpers/
 cp "$build_root/release/HarborUsageCardAgent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"
 cp "$build_root/release/HarborProxyAgent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
 cp "$project_root/Resources/Info.plist" "$staging_app_path/Contents/Info.plist"
-# Stamp builds with a monotonic revision and exact Git commit.
-build_number="$(git -C "$project_root" rev-list --count HEAD 2>/dev/null || echo 13)"
-build_commit="$(git -C "$project_root" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
-if [[ -n "$(git -C "$project_root" status --porcelain 2>/dev/null)" ]]; then
-  build_commit="${build_commit}-dirty"
-fi
-release_tag="$(git -C "$project_root" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
-version_tag="$release_tag"
-# Without an exact release tag, retain the version declared in Info.plist.
-# A previous tag must not downgrade a newly prepared installer.
+# Record the exact checkout used for this package.
 if [[ "$build_number" == <-> ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$staging_app_path/Contents/Info.plist"
 fi
-if [[ "$version_tag" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${version_tag#v}" "$staging_app_path/Contents/Info.plist"
+if [[ "$release_tag" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${release_tag#v}" "$staging_app_path/Contents/Info.plist"
 fi
 /usr/libexec/PlistBuddy -c "Add :HarborGitCommit string $build_commit" "$staging_app_path/Contents/Info.plist"
 echo "==> 版本标记：${release_tag:-development} (${build_number}) · $build_commit"
 cp "$project_root/Resources/AppIcon.icns" "$staging_app_path/Contents/Resources/AppIcon.icns"
 # SwiftPM-generated resources are looked up via Bundle.module at runtime.
-resource_bundle="$build_root/release/CodexHarbor_CodexHarbor.bundle"
 if [[ -d "$resource_bundle" ]]; then
   cp -R "$resource_bundle" "$staging_app_path/Contents/Resources/"
   # SwiftPM incremental builds may retain a previously declared resource.
@@ -274,7 +325,6 @@ if [[ -d "$project_root/Resources/Dashboard" ]]; then
   mkdir -p "$staging_app_path/Contents/Resources/Dashboard"
   cp "$project_root/Resources/Dashboard/"* "$staging_app_path/Contents/Resources/Dashboard/"
 fi
-host_arch="$(uname -m)"
 geo_source="$project_root/Resources/GeoData/$host_arch"
 geo_manifest="$geo_source/SHA256SUMS"
 for required in geoip.dat geosite.dat; do
@@ -307,7 +357,11 @@ cp "$mihomo_source/mihomo" "$geo_source/geoip.dat" "$geo_source/geosite.dat" "$m
 chmod 644 "$mihomo_destination/geoip.dat" "$mihomo_destination/geosite.dat"
 cp "$project_root/Resources/GeoData/README.md" "$mihomo_destination/GeoData-README.md"
 cp "$geo_manifest" "$mihomo_destination/GeoData-SHA256SUMS"
-cp "$project_root/Resources/GeoData/GeoIP-LICENSE" "$project_root/Resources/GeoData/GeoSite-LICENSE" "$mihomo_destination/"
+for license in GeoIP-LICENSE GeoSite-LICENSE; do
+  if [[ -f "$project_root/Resources/GeoData/$license" ]]; then
+    cp "$project_root/Resources/GeoData/$license" "$mihomo_destination/"
+  fi
+done
 cp "$project_root/Resources/Mihomo/LICENSE" "$project_root/Resources/Mihomo/README.md" "$staging_app_path/Contents/Resources/Mihomo/"
 mkdir -p "$staging_app_path/Contents/Resources/Yams"
 cp "$project_root/Resources/Yams/LICENSE" "$project_root/Resources/Yams/LICENSE-libyaml" "$staging_app_path/Contents/Resources/Yams/"
@@ -329,59 +383,19 @@ codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_a
 
 codesign --verify --deep --strict "$staging_app_path"
 plutil -lint "$staging_app_path/Contents/Info.plist"
+if [[ "$(digest_inputs "${package_inputs[@]}")" != "$resource_digest" ||
+      "$(digest_inputs "${release_files[@]}")" != "$output_digest" ||
+      "$(digest_inputs "${source_paths[@]}")" != "$source_digest" ]]; then
+  echo "打包期间输入已变化，请重新构建。" >&2
+  exit 4
+fi
 
 rm -rf "$app_path"
 mv "$staging_app_path" "$app_path"
+save_receipt "$package_receipt" "$package_key" "$(digest_inputs "$app_path")"
 
 echo "==> Release 包已生成：$app_path"
 
-if [[ "$install_app" != true ]]; then
-  echo "==> --no-install：仅生成 Release App，不替换 /Applications、不重载 Agent"
-  echo "$app_path"
-  exit 0
+if [[ "$install_app" == true ]]; then
+  python3 "$project_root/Scripts/install-app.py" "$app_path"
 fi
-
-echo "==> 安装到 /Applications"
-if [[ -d "$installed_app_path" && "$(app_signing_fingerprint "$installed_app_path")" != "$installed_signer" ]]; then
-  echo "编译期间已安装版本的签名发生变化，已停止替换。" >&2
-  exit 6
-fi
-source "$project_root/Scripts/proxy-deployment-guard.sh"
-proxy_require_app_closed || exit 6
-if [[ -e "$installed_backup_path" ]]; then
-  echo "保留的上一版本仍存在；请在确认可回退且验收完成后手动归档，拒绝覆盖备份。" >&2
-  exit 6
-fi
-proxy_backup_configuration || exit 6
-rm -rf "$installed_staging_path"
-/usr/bin/ditto "$app_path" "$installed_staging_path"
-codesign --verify --deep --strict "$installed_staging_path"
-plutil -lint "$installed_staging_path/Contents/Info.plist"
-
-if [[ -e "$installed_app_path" ]]; then
-  mv "$installed_app_path" "$installed_backup_path"
-fi
-
-if mv "$installed_staging_path" "$installed_app_path"; then
-  echo "==> 新版已替换，保留上一版本直到运行态健康验证完成"
-else
-  echo "安装新版失败，正在恢复原应用。" >&2
-  rm -rf "$installed_staging_path"
-  if [[ -e "$installed_backup_path" ]]; then
-    mv "$installed_backup_path" "$installed_app_path"
-  fi
-  exit 5
-fi
-
-/bin/zsh "$project_root/Scripts/verify-installed-app.sh" --offline
-
-verify_log="/tmp/codexharbor-install-verify.log"
-verify_status="/tmp/codexharbor-install-verify.status"
-rm -f "$verify_log" "$verify_status"
-nohup /bin/zsh "$project_root/Scripts/reload-and-verify-installed-app.sh" >"$verify_log" 2>&1 &
-
-echo "==> 已安排 Agent 安全重载与运行态校验"
-echo "    状态：$verify_status"
-echo "    日志：$verify_log"
-echo "    若 health/catalog 校验失败，将自动恢复上一版本。"
-echo "$installed_app_path"

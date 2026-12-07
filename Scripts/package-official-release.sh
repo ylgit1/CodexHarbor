@@ -56,7 +56,6 @@ export CODEX_HARBOR_EXPECTED_COMMIT="${GITHUB_SHA:0:12}"
 ./Scripts/build-app.sh fast --no-install
 ./Scripts/create-dmg.sh
 source_dmg=$(./Scripts/create-dmg.sh --print-path)
-./Scripts/verify-dmg.sh "$source_dmg" --developer-id
 # Exercise authenticated launchd/XPC with the same certificate in a temporary
 # service. The mounted-copy test above also runs the actual packaged helper.
 python3 Scripts/proxy-ipc-smoke.py
@@ -76,6 +75,6 @@ PY
 ./Scripts/verify-dmg.sh "$source_dmg" --notarized --static-only
 
 asset="Codex-Harbor-v${VERSION}-arm64.dmg"
-/bin/cp "$source_dmg" "dist/$asset"
+[[ "$source_dmg" -ef "dist/$asset" ]]
 (cd dist && /usr/bin/shasum -a 256 "$asset" > SHA256SUMS)
 printf 'ASSET_NAME=%s\n' "$asset" >> "$GITHUB_ENV"

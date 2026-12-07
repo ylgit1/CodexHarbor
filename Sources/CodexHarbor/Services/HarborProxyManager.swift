@@ -552,9 +552,9 @@ final class HarborProxyManager: ObservableObject {
         }
         var probeUnderlay: HarborMihomoProbeConfiguration.Underlay { base.map(HarborMihomoProbeConfiguration.Underlay.native) ?? .direct }
         var id: String { residentRoute.routeID }
+        var supportsUDP: Bool { base.map(HarborMihomoCatalog.supportsUDP(through:)) ?? true }
         func issue(for relay: HarborProxyNode) -> HarborProxyProbeIssue? {
-            guard let base, relay.network.lowercased() == "udp" else { return nil }
-            return HarborMihomoCatalog.supportsUDP(through: base) ? nil : .udpUnsupported
+            relay.network.lowercased() == "udp" && !supportsUDP ? .udpUnsupported : nil
         }
     }
     private struct GatewayBackend {
@@ -617,6 +617,7 @@ final class HarborProxyManager: ObservableObject {
     }
 
     var vpnGateCurrentNodeName: String? { currentVPNGateBase?.displayName }
+    var vpnGateRouteSupportsUDP: Bool { preferredVPNGatePath?.supportsUDP ?? true }
 
     private var currentVPNGateBase: HarborProxyNode? {
         guard let state = mihomoState, state.ready, let id = state.selectedID else { return nil }
@@ -2930,14 +2931,6 @@ final class HarborProxyManager: ObservableObject {
         case cancelled
     }
 
-    func vpnGateCandidates(in subscriptionID: String) -> [HarborProxyNode] {
-        let now = Date.now
-        return nodes.filter { node in
-            node.subscriptionID == subscriptionID &&
-                HarborVPNGateProbePolicy.candidateKind(for: node, evidence: nodeNetworkEvidence[node.host], now: now) != nil
-        }
-    }
-
     @discardableResult
     func refreshCommunitySubscription(_ id: String) async -> SubscriptionRefreshFeedback {
         guard canRefreshSubscription, let subscription = subscriptions.first(where: { $0.id == id }) else { return .failed }
@@ -2953,10 +2946,17 @@ final class HarborProxyManager: ObservableObject {
         }
         guard !Task.isCancelled, !shuttingDownConnection,
               epoch == connectionCoordinator.networkEpoch else { return .cancelled }
-        if source == .vpnGate {
-            let addresses = Set(vpnGateCandidates(in: id).map { "\($0.host):\($0.port)" })
-            proxyAudit("vpngate_list_filtered", note: "addresses=\(addresses.count)")
-            return .filtered(addresses.count)
+        if let path {
+            let members = nodes.filter { $0.subscriptionID == id }
+            let evidence = nodeNetworkEvidence
+            let supportsUDP = path.supportsUDP
+            let count = await Task.detached(priority: .utility) {
+                HarborVPNGateProbePolicy.topCandidates(in: members, evidence: evidence, supportsUDP: supportsUDP).count
+            }.value
+            guard !Task.isCancelled, !shuttingDownConnection, epoch == connectionCoordinator.networkEpoch,
+                  preferredVPNGatePath?.id == path.id else { return .cancelled }
+            proxyAudit("vpngate_list_filtered", note: "addresses=\(count)")
+            return .filtered(count)
         }
         // Preserve explicit refresh behavior of the existing residential feed.
         if source == .residential, !busy, !latencyTesting, !connectionTransition {
@@ -3115,7 +3115,11 @@ final class HarborProxyManager: ObservableObject {
     private func scheduleVPNGateEntryClassification(subscriptionID: String, path: VPNGatePath) {
         guard networkOnline, !shuttingDownConnection, vpnGateClassificationTask == nil,
               preferredVPNGatePath?.id == path.id else { return }
-        let candidates = nodes.filter { $0.subscriptionID == subscriptionID && $0.protocolName == "openvpn" }
+        let canUseUDP = path.supportsUDP
+        let candidates = HarborVPNGateProbePolicy.publisherScoreOrder(nodes.filter {
+            $0.subscriptionID == subscriptionID && $0.protocolName == "openvpn" &&
+                (canUseUDP || $0.network.lowercased() != "udp")
+        })
         let cached = nodeNetworkEvidence.filter { $0.value.isFresh() }
         guard !HarborVPNGate.unclassifiedVolunteerIPs(in: candidates, cached: Set(cached.keys), limit: 48).isEmpty else { return }
         let epoch = connectionCoordinator.networkEpoch

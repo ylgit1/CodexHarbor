@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Publish a verified Codex Harbor installer to Gitee from this Mac."""
+"""Publish a verified local Codex Harbor installer to Gitee or both hosts."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -284,68 +285,72 @@ def git_refs(remote, *patterns):
     return {name: oid for oid, name in (line.split("\t") for line in listing.splitlines())}
 
 
-def get_github_source(tag):
+def get_local_source(tag):
     ref = f"refs/tags/{tag}"
-    refs = git_refs(GITHUB_REMOTE, ref, ref + "^{}")
-    tag_oid = refs.get(ref)
-    commit = refs.get(ref + "^{}", tag_oid)
-    if not tag_oid or not re.fullmatch(r"[0-9a-f]{40}", commit):
-        raise PublishError("GitHub 上没有对应的发布标签。")
+    try:
+        tag_oid = command("git", "rev-parse", "--verify", "--quiet", ref)
+        commit = command("git", "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+    except subprocess.CalledProcessError as error:
+        raise PublishError(f"缺少本地发布标签 {tag}。请先用该版本的源码准备安装包。") from error
     return tag_oid, commit
 
 
-def prepare_assets(tag, commit, local_dir, stage):
-    release = json.loads(command("gh", "api", f"repos/{GITHUB_REPOSITORY}/releases/tags/{tag}"))
-    if (release.get("tag_name") != tag or release.get("draft") is not False
-            or release.get("prerelease") is not False):
-        raise PublishError("GitHub 发行版须使用对应的正式版本标签。")
+def find_installer(tag, directory):
+    names = [f"Codex-Harbor-{tag}-local-arm64.dmg", f"Codex-Harbor-{tag}-arm64.dmg"]
+    locations = [directory] if directory else [ROOT / "dist" / tag, ROOT / "dist"]
+    for folder in locations:
+        matching = [folder / name for name in names if (folder / name).is_file()]
+        if len(matching) > 1:
+            raise PublishError("同一目录有两个安装包，请通过 --asset 指定要发布的本机文件。")
+        if matching:
+            return matching[0]
+    raise PublishError(f"未找到 {tag} 的本机 DMG。请先打包，或通过 --assets-dir 指定本机目录。")
 
-    notarized_name = f"Codex-Harbor-{tag}-arm64.dmg"
-    local_name = f"Codex-Harbor-{tag}-local-arm64.dmg"
-    entries = [entry for entry in release["assets"] if entry.get("state") == "uploaded"]
-    installers = [entry for entry in entries if entry["name"] in (notarized_name, local_name)]
-    sums = [entry for entry in entries if entry["name"] == "SHA256SUMS"]
-    if len(installers) != 1 or len(sums) != 1:
-        raise PublishError("GitHub 发行版须包含一份对应版本的 DMG 和 SHA256SUMS。")
-    sources = [entry for entry in entries if re.fullmatch(r"Mihomo-v[\d.]+-source\.tar\.gz", entry["name"])]
-    selected = installers + sums + sources
-    if len({entry["name"] for entry in selected}) != len(selected):
-        raise PublishError("GitHub 发行版有重名附件。")
 
-    assets = []
-    for entry in selected:
-        name = entry["name"]
-        local_asset = local_dir / name
-        staged_asset = stage / name
-        remote_digest = entry.get("digest")
-        if (remote_digest and local_asset.is_file()
-                and remote_digest == "sha256:" + file_sha256(local_asset)):
-            shutil.copyfile(local_asset, staged_asset)
-        else:
-            command("gh", "release", "download", tag, "--repo", GITHUB_REPOSITORY,
-                    "--pattern", name, "--dir", str(stage), timeout=600)
-        digest = file_sha256(staged_asset)
-        if (staged_asset.stat().st_size != entry["size"]
-                or (remote_digest and remote_digest != "sha256:" + digest)):
-            raise PublishError(f"附件 {name} 与 GitHub 发行版记录不符。")
-        assets.append((staged_asset, digest))
+def prepare_assets(tag, commit, installer, expected_sha256, stage):
+    # Both platforms read the same private snapshot even if a new build
+    # replaces the original file while an upload is running.
+    image = stage / installer.name
+    shutil.copyfile(installer, image)
+    digest = file_sha256(image)
+    if expected_sha256 and expected_sha256 != digest:
+        raise PublishError("本机 DMG 的 SHA-256 校验值不符。")
 
-    installer, digest = assets[0]
-    manifest = (stage / "SHA256SUMS").read_text(encoding="utf-8")
-    matches = [value for value, name in re.findall(r"^([0-9a-f]{64})\s+\*?(\S+)$", manifest, re.M)
-               if name == installer.name]
-    if matches != [digest]:
-        raise PublishError("DMG 与 GitHub 发行版的 SHA256SUMS 不符。")
+    local_manifest = installer.with_name("SHA256SUMS")
+    entries = []
+    if local_manifest.is_file():
+        entries = re.findall(r"^([0-9a-f]{64})[ \t]+\*?([^ \t\r\n]+)$",
+                             local_manifest.read_text(encoding="utf-8"), re.M)
+        saved = [value for value, name in entries if name == installer.name]
+        if saved and saved != [digest]:
+            raise PublishError("本机 DMG 与相邻的 SHA256SUMS 不符。")
+        if not saved:
+            entries = []  # An adjoining manifest can belong to another build.
 
-    verify_args = ["/bin/zsh", str(ROOT / "Scripts/verify-dmg.sh"), str(installer)]
-    if installer.name == notarized_name:
+    assets = [(image, digest)]
+    seen = {image.name}
+    for archive_digest, name in entries:
+        if re.fullmatch(r"Mihomo-v[\d.]+-source\.tar\.gz", name):
+            if name in seen:
+                raise PublishError(f"校验清单有重名附件 {name}。")
+            seen.add(name)
+            archive = stage / name
+            shutil.copyfile(installer.parent / name, archive)
+            verify_local(archive, archive_digest)
+            assets.append((archive, archive_digest))
+    sums = stage / "SHA256SUMS"
+    sums.write_text("".join(f"{value}  {asset.name}\n" for asset, value in assets), encoding="utf-8")
+    assets.append((sums, file_sha256(sums)))
+
+    verify_args = ["/bin/zsh", str(ROOT / "Scripts/verify-dmg.sh"), str(image)]
+    if installer.name == f"Codex-Harbor-{tag}-arm64.dmg":
         verify_args.extend(("--notarized", "--static-only"))
     verify_env = dict(os.environ, CODEX_HARBOR_EXPECTED_VERSION=tag[1:],
                       CODEX_HARBOR_EXPECTED_COMMIT=commit[:12])
     print("正在核对 DMG 签名、版本和源码提交。", flush=True)
     verification = command(*verify_args, env=verify_env, timeout=180)
     print(verification.splitlines()[-1], flush=True)
-    return assets, release.get("body") or "", release.get("name")
+    return assets
 
 
 def have_commit(oid):
@@ -356,61 +361,117 @@ def have_commit(oid):
 def is_ancestor(older, newer):
     result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], cwd=ROOT)
     if result.returncode > 1:
-        raise PublishError("无法核对 Gitee 主分支的提交关系。")
+        raise PublishError("无法核对远端主分支的提交关系。")
     return result.returncode == 0
 
 
-def sync_gitee_refs(tag, tag_oid, commit, token, stage):
+def sync_refs(remote, platform, tag, tag_oid, commit, credential_args, env):
     ref = f"refs/tags/{tag}"
     main_ref = "refs/heads/main"
-    refs = git_refs(GITEE_REMOTE, main_ref, ref, ref + "^{}")
-    gitee_tag = refs.get(ref + "^{}", refs.get(ref))
-    gitee_main = refs.get(main_ref)
-    if gitee_tag and gitee_tag != commit:
-        raise PublishError("Gitee 上的同名标签已指向另一个提交。")
-    if not gitee_main:
-        raise PublishError("无法找到 Gitee 主分支。")
+    refs = git_refs(remote, main_ref, ref, ref + "^{}")
+    published_tag = refs.get(ref + "^{}", refs.get(ref))
+    main = refs.get(main_ref)
+    if published_tag and published_tag != commit:
+        raise PublishError(f"{platform} 上的同名标签已指向另一个提交。")
+    if not main:
+        raise PublishError(f"无法找到 {platform} 主分支。")
 
     push_refs = []
-    if not have_commit(commit) or not gitee_tag:
-        command("git", "fetch", "--no-tags", "--no-write-fetch-head", GITHUB_REMOTE, ref)
-    if gitee_main != commit:
-        if not have_commit(gitee_main):
-            command("git", "fetch", "--no-tags", "--no-write-fetch-head", GITEE_REMOTE, main_ref)
-        if not is_ancestor(commit, gitee_main):
-            if not is_ancestor(gitee_main, commit):
-                raise PublishError("Gitee 主分支与发布提交已分叉。")
+    if main != commit:
+        if not have_commit(main):
+            command("git", "fetch", "--no-tags", "--no-write-fetch-head", remote, main_ref)
+        if not is_ancestor(commit, main):
+            if not is_ancestor(main, commit):
+                raise PublishError(f"{platform} 主分支与发布提交已分叉。")
             push_refs.append(f"{commit}:{main_ref}")
-    if not gitee_tag:
+    if not published_tag:
         push_refs.append(f"{tag_oid}:{ref}")
     if push_refs:
-        askpass = stage / "gitee-askpass"
-        askpass.write_text(
-            '#!/bin/sh\ncase "$1" in\n'
-            '  *Username*) printf "%s\\n" "$GITEE_ACCOUNT" ;;\n'
-            '  *Password*) printf "%s\\n" "$GITEE_TOKEN" ;;\n'
-            'esac\n', encoding="utf-8",
-        )
-        askpass.chmod(0o700)
-        env = dict(os.environ, GIT_ASKPASS=str(askpass), GIT_TERMINAL_PROMPT="0",
-                   GITEE_ACCOUNT=GITEE_ACCOUNT, GITEE_TOKEN=token, LC_ALL="C")
-        command("git", "-c", "credential.helper=", "push", "--atomic", GITEE_REMOTE,
+        command("git", "-c", "credential.helper=", *credential_args, "push", "--atomic", remote,
                 *push_refs, env=env, timeout=180)
-    refs = git_refs(GITEE_REMOTE, ref, ref + "^{}")
-    if refs.get(ref + "^{}", refs.get(ref)) != commit:
-        raise PublishError("Gitee 发布标签校验失败。")
+        refs = git_refs(remote, ref, ref + "^{}")
+        if refs.get(ref + "^{}", refs.get(ref)) != commit:
+            raise PublishError(f"{platform} 发布标签校验失败。")
+
+
+def publish_gitee(tag, tag_oid, commit, assets, notes, token, stage):
+    askpass = stage / "gitee-askpass"
+    askpass.write_text(
+        '#!/bin/sh\ncase "$1" in\n'
+        '  *Username*) printf "%s\\n" "$GITEE_ACCOUNT" ;;\n'
+        '  *Password*) printf "%s\\n" "$GITEE_TOKEN" ;;\n'
+        'esac\n', encoding="utf-8",
+    )
+    askpass.chmod(0o700)
+    env = dict(os.environ, GIT_ASKPASS=str(askpass), GIT_TERMINAL_PROMPT="0",
+               GITEE_ACCOUNT=GITEE_ACCOUNT, GITEE_TOKEN=token, LC_ALL="C")
+    sync_refs(GITEE_REMOTE, "Gitee", tag, tag_oid, commit, (), env)
+    publish_attachments(tag, commit, assets, notes, token)
+
+
+def github_release(tag):
+    result = subprocess.run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPOSITORY,
+         "--json", "tagName,isDraft,isPrerelease,assets,url"],
+        cwd=ROOT, capture_output=True, text=True, timeout=45,
+    )
+    if result.returncode:
+        if "release not found" in result.stderr.lower():
+            return None
+        raise PublishError("无法读取 GitHub 发行版。请检查 GitHub 授权和网络。")
+    return json.loads(result.stdout)
+
+
+def missing_github_assets(release, tag, assets):
+    if release.get("tagName") != tag or release.get("isPrerelease") is not False:
+        raise PublishError("GitHub 上已有同名的非正式发行版。")
+    missing = []
+    for local_asset, digest in assets:
+        matches = [item for item in release["assets"] if item["name"] == local_asset.name]
+        if not matches:
+            missing.append(local_asset)
+        elif (len(matches) != 1 or matches[0].get("size") != local_asset.stat().st_size
+              or matches[0].get("digest") != "sha256:" + digest
+              or matches[0].get("state") != "uploaded"):
+            raise PublishError(f"GitHub 已有内容不同的附件 {local_asset.name}。")
+    return missing
+
+
+def publish_github(tag, tag_oid, commit, assets, notes, stage):
+    sync_refs(GITHUB_REMOTE, "GitHub", tag, tag_oid, commit,
+              ("-c", "credential.helper=!gh auth git-credential"), os.environ)
+    release = github_release(tag)
+    if release is None:
+        notes_file = stage / "release-notes.md"
+        notes_file.write_text(notes, encoding="utf-8")
+        command("gh", "release", "create", tag, *(str(path) for path, _ in assets),
+                "--repo", GITHUB_REPOSITORY, "--verify-tag", "--latest",
+                "--title", f"Codex Harbor {tag}", "--notes-file", str(notes_file), timeout=2400)
+    else:
+        missing = missing_github_assets(release, tag, assets)
+        if missing:
+            command("gh", "release", "upload", tag, *(str(path) for path in missing),
+                    "--repo", GITHUB_REPOSITORY, timeout=2400)
+        if release.get("isDraft"):
+            command("gh", "release", "edit", tag, "--repo", GITHUB_REPOSITORY,
+                    "--draft=false", "--latest")
+    release = github_release(tag)
+    if not release or release.get("isDraft") or missing_github_assets(release, tag, assets):
+        raise PublishError("GitHub 正式发行版附件未完成核对。")
+    print("GITHUB_RELEASE_URL=" + release["url"], flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--configure", action="store_true", help="Save a Gitee token in macOS Keychain")
-    mode.add_argument("--tag", help="Published vX.Y.Z GitHub Release tag")
+    mode.add_argument("--tag", help="Local vX.Y.Z release tag")
+    parser.add_argument("--both", action="store_true", help="Upload the local installer to GitHub and Gitee in parallel")
     parser.add_argument("--assets-dir", type=Path, help="Directory containing the local release files")
     parser.add_argument("--commit", help="Expected full source commit SHA")
     parser.add_argument("--asset", type=Path, help="Verified installer used by the original entry point")
     parser.add_argument("--sha256", help="Verified installer SHA-256 paired with --asset")
-    parser.add_argument("--notes", type=Path, help="Release notes paired with --asset")
+    parser.add_argument("--notes", type=Path, help="Local release notes")
     args = parser.parse_args()
 
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -422,11 +483,15 @@ def main():
         raise PublishError("请使用 vX.Y.Z 格式的正式版本标签，例如 v0.1.42。")
     if args.commit and not re.fullmatch(r"[0-9a-f]{40}", args.commit):
         raise PublishError("Expected a full source commit SHA.")
-    if args.asset is not None and (not args.commit or not args.sha256
-            or not re.fullmatch(r"[0-9a-f]{64}", args.sha256) or args.asset.suffix.lower() != ".dmg"):
-        raise PublishError("--asset requires a DMG, --commit, and --sha256.")
-    if not args.asset and (args.sha256 or args.notes):
-        raise PublishError("--sha256 and --notes require --asset.")
+    if args.asset is not None and (args.assets_dir or args.asset.suffix.lower() != ".dmg"):
+        raise PublishError("--asset expects a local DMG path.")
+    if args.sha256 and not re.fullmatch(r"[0-9a-f]{64}", args.sha256):
+        raise PublishError("Expected a lowercase SHA-256.")
+
+    _, commit = get_local_source(args.tag)
+    if args.commit and args.commit != commit:
+        raise PublishError("本地发布标签与指定的源码提交不符。")
+    installer = args.asset or find_installer(args.tag, args.assets_dir)
 
     token = require_token()
     # Pass the Mac's current proxy to tools that use environment proxy settings.
@@ -434,28 +499,45 @@ def main():
         if scheme in ("http", "https", "no"):
             os.environ.setdefault(scheme + "_proxy", value)
 
-    if args.asset:
-        verify_local(args.asset, args.sha256)
-        notes = args.notes.read_text(encoding="utf-8") if args.notes else (
-            f"Codex Harbor {args.tag}\n\nSource commit {args.commit}\n\nDMG SHA-256 {args.sha256}\n"
-        )
-        publish_attachments(args.tag, args.commit, [(args.asset, args.sha256)], notes, token)
-        return
-
-    tag_oid, commit = get_github_source(args.tag)
-    if args.commit and args.commit != commit:
-        raise PublishError("GitHub 发布标签与指定的源码提交不符。")
-    local_dir = args.assets_dir or ROOT / "dist"
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    os.environ["GH_PROMPT_DISABLED"] = "1"
+    if args.both:
+        if command("gh", "api", f"repos/{GITHUB_REPOSITORY}", "--jq", ".permissions.push") != "true":
+            raise PublishError("当前 GitHub 账号没有发布权限。")
     with tempfile.TemporaryDirectory(prefix="harbor-gitee-release-") as directory:
         stage = Path(directory)
-        assets, notes, title = prepare_assets(args.tag, commit, local_dir, stage)
-        sync_gitee_refs(args.tag, tag_oid, commit, token, stage)
-        publish_attachments(args.tag, commit, assets, notes, token, title)
+        assets = prepare_assets(args.tag, commit, installer, args.sha256, stage)
+        tag_oid, checked_commit = get_local_source(args.tag)
+        if checked_commit != commit:
+            raise PublishError("验包期间本地标签发生变化。")
+        signing = ("使用 Developer ID 签名并经 Apple 公证。"
+                   if installer.name == f"Codex-Harbor-{args.tag}-arm64.dmg"
+                   else "使用本地证书签名，未经 Apple 公证。")
+        notes = args.notes.read_text(encoding="utf-8") if args.notes else (
+            f"Codex Harbor {args.tag}\n\n适用于 macOS 14 或更新版本的 Apple 芯片 Mac。{signing}\n\n"
+            f"源码提交 {commit}\n\nDMG SHA-256 {assets[0][1]}\n"
+        )
+        if not args.both:
+            publish_gitee(args.tag, tag_oid, commit, assets, notes, token, stage)
+            return
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            uploads = {
+                "GitHub": executor.submit(publish_github, args.tag, tag_oid, commit, assets, notes, stage),
+                "Gitee": executor.submit(publish_gitee, args.tag, tag_oid, commit, assets, notes, token, stage),
+            }
+            errors = []
+            for platform, upload in uploads.items():
+                try:
+                    upload.result()
+                except (PublishError, OSError, ValueError, subprocess.SubprocessError) as error:
+                    errors.append(f"{platform}: {error}")
+            if errors:
+                raise PublishError("\n".join(errors))
 
 
 if __name__ == "__main__":
     try:
         main()
     except (PublishError, OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f"Gitee publishing failed: {error}", file=sys.stderr)
+        print(f"发布未完成：{error}", file=sys.stderr)
         sys.exit(1)

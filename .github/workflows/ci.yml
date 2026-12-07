@@ -49,8 +49,11 @@ jobs:
           /bin/zsh -n Scripts/build-app.sh
           /bin/zsh -n Scripts/create-dmg.sh
           /bin/zsh -n Scripts/verify-dmg.sh
+          /bin/zsh -n Scripts/deploy-latest.sh
+          /bin/zsh -n Scripts/publish-release.sh
           /bin/bash -n Scripts/package-official-release.sh
           plutil -lint Resources/Info.plist
+          python3 -B Scripts/package-workflow-smoke.py
       - name: Unit and integration tests
         run: swift test --parallel --jobs "$CODEX_HARBOR_BUILD_JOBS"
       - name: Check application and helper compilation (incremental debug)

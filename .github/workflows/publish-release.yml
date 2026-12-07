@@ -73,29 +73,5 @@ jobs:
             printf '\nSource commit `%s`\n' "$GITHUB_SHA"
           } > "$RUNNER_TEMP/release-notes.md"
           gh release create "v${VERSION}" "dist/${ASSET_NAME}" dist/SHA256SUMS \
-            --target "$GITHUB_SHA" --title "Codex Harbor v${VERSION}" \
+            --target "$GITHUB_SHA" --latest --title "Codex Harbor v${VERSION}" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
-      - name: Update public latest DMG mirror
-        shell: bash
-        run: |
-          set -euo pipefail
-          git fetch origin release-assets
-          git worktree add -B release-assets "$RUNNER_TEMP/harbor-release-assets" origin/release-assets
-          assets="$RUNNER_TEMP/harbor-release-assets"
-          mkdir -p "$assets/v${VERSION}" "$assets/latest"
-          cp "dist/${ASSET_NAME}" "$assets/v${VERSION}/${ASSET_NAME}"
-          cp "dist/${ASSET_NAME}" "$assets/latest/Codex-Harbor-arm64.dmg"
-          cp dist/SHA256SUMS "$assets/v${VERSION}/SHA256SUMS"
-          (cd "$assets/latest" && shasum -a 256 Codex-Harbor-arm64.dmg > SHA256SUMS)
-          python3 - "$assets/latest/build-info.json" "$VERSION" "$GITHUB_SHA" <<'PY'
-          import json, sys
-          from datetime import datetime, timezone
-          path, version, sha = sys.argv[1:]
-          with open(path, 'w') as output:
-              json.dump({'version':version,'sourceCommit':sha,'builtAt':datetime.now(timezone.utc).isoformat()}, output)
-          PY
-          git -C "$assets" config user.name 'github-actions[bot]'
-          git -C "$assets" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git -C "$assets" add "v${VERSION}" latest
-          git -C "$assets" commit -m "release-assets: v${VERSION}"
-          git -C "$assets" push origin HEAD:release-assets

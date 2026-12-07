@@ -664,6 +664,52 @@ struct HarborNetworkProxyTests {
         #expect(HarborVPNGateProbePolicy.candidateKind(for: volunteer) == .volunteer)
     }
 
+    @Test("VPN Gate ranks up to 30 distinct compatible addresses by publisher score")
+    func vpnGateScoreShortlist() {
+        func relay(_ id: String, octet: Int, score: Int?, proto: String = "tcp") -> HarborProxyNode {
+            let host = "93.184.216.\(octet)"
+            let config = """
+            remote \(host) 443
+            proto \(proto)
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            </ca>
+            <cert>
+            -----BEGIN CERTIFICATE-----
+            </cert>
+            <key>
+            -----BEGIN PRIVATE KEY-----
+            </key>
+            """
+            var node = HarborProxyNode(id: id, name: id, protocolName: "openvpn", host: host, port: 443,
+                credential: Data(config.utf8).base64EncodedString(), network: proto, security: "vpngate-unverified")
+            node.vpnGateMetrics = .init(score: score, ping: octet * 10, speed: nil, sessions: nil,
+                                        uptime: nil, totalUsers: nil)
+            return node
+        }
+
+        let volunteers = (1...35).map { relay("volunteer-\($0)", octet: $0, score: $0) }
+        var publisherHosting = relay("publisher-hosting", octet: 100, score: 300)
+        publisherHosting.security = "vpngate-datacenter"
+        let hosting = relay("hosting", octet: 101, score: 290)
+        var incompatible = relay("invalid", octet: 35, score: 280)
+        incompatible.credential = "invalid"
+        let udp = relay("udp", octet: 35, score: 270, proto: "udp")
+        let duplicate = relay("duplicate", octet: 34, score: 10)
+        let unscored = relay("unscored", octet: 102, score: nil)
+        let nodes = [publisherHosting, hosting, incompatible, udp, duplicate, unscored] + volunteers
+        let evidence: [String: HarborProxyNetworkEvidence] = [hosting.host: .init(kind: .hosting, isp: nil)]
+        let topTCP = HarborVPNGateProbePolicy.topCandidates(in: nodes, evidence: evidence, supportsUDP: false)
+        #expect(topTCP.map(\.id) == volunteers.reversed().prefix(30).map(\.id))
+
+        let topWithUDP = HarborVPNGateProbePolicy.topCandidates(in: nodes, evidence: evidence, supportsUDP: true)
+        #expect(topWithUDP.map(\.id) == [udp.id] + topTCP.dropFirst().map(\.id))
+
+        let smallList = HarborVPNGateProbePolicy.topCandidates(in: [unscored, volunteers[0]],
+                                                               evidence: [:], supportsUDP: true)
+        #expect(smallList.map(\.id) == [volunteers[0].id, unscored.id])
+    }
+
     @Test("Ordinary probe settings accept HTTPS hostnames and reject unauthenticated transports and credentials")
     func ordinaryProbeAddress() {
         #expect(HarborProxyRealPingTarget.validatedHTTPS("https://example.org/health") != nil)

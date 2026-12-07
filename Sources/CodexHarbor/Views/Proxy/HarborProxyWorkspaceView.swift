@@ -64,6 +64,7 @@ struct HarborProxyWorkspaceView: View {
         var filter: CatalogFilter?
         var filteredNodes: [HarborProxyNode] = []
         var sourceNodes: [HarborProxyNode] = []
+        var sourceLatencyNodes: [HarborProxyNode] = []
         var sourceAddressCount = 0
         var categoryAddressCount = 0
         var visibleNodes: [HarborProxyNode] = []
@@ -172,6 +173,7 @@ struct HarborProxyWorkspaceView: View {
         let downloads: [String: HarborProxyDownloadObservation]
         let subscriptions: [HarborProxySubscription]
         let evidence: [String: HarborProxyNetworkEvidence]
+        let vpnGateSupportsUDP: Bool
         let serverLocations: [String: HarborProxyIPLocation]
         let exits: [String: HarborProxyExitLocation]
         let unknownExits: Set<String>
@@ -194,6 +196,12 @@ struct HarborProxyWorkspaceView: View {
         case .current: return existing == catalogFilter ? catalog.filteredNodes : []
         case .all: return sourceGroupNodes
         }
+    }
+
+    private var latencyBatchNodes: [HarborProxyNode] {
+        guard let existing = catalog.filter, existing.source == source else { return [] }
+        if isVPNGateSource || batchScope == .all { return catalog.sourceLatencyNodes }
+        return existing == catalogFilter ? catalog.visibleNodes : []
     }
 
     private var availableCategories: [NodeCategory] {
@@ -235,6 +243,7 @@ struct HarborProxyWorkspaceView: View {
             refreshScheduler.needsRefresh = false
             let input = CatalogInput(nodes: proxy.nodes, results: displayedProbeResults, downloads: proxy.downloadResults,
                                      subscriptions: proxy.subscriptions, evidence: proxy.nodeNetworkEvidence,
+                                     vpnGateSupportsUDP: proxy.vpnGateRouteSupportsUDP,
                                      serverLocations: proxy.nodeServerLocations, exits: proxy.nodeExitLocations,
                                      unknownExits: proxy.exitGeoUnrecognizedIDs, favorites: favorites,
                                      switchingNodeID: visibleSwitchingNodeID,
@@ -279,7 +288,6 @@ struct HarborProxyWorkspaceView: View {
             results[node.id].map { $0.isUsable(now: now) && scope.accepts($0, for: node) } == true ? node.id : nil
         })
 
-        // Keep distinct connection settings available to the batch probes.
         func priority(_ node: HarborProxyNode) -> Int {
             if node.id == scope.activeID { return 8 }
             if favorites.contains(node.id) { return 4 }
@@ -298,7 +306,15 @@ struct HarborProxyWorkspaceView: View {
         }
         snapshot.localNodeCount = addressCount(localNodes)
         snapshot.favoriteCount = addressCount(favoriteNodes)
-        for (id, members) in Dictionary(grouping: sourceNodes, by: \.subscriptionID) {
+        var groups = Dictionary(grouping: sourceNodes, by: \.subscriptionID)
+        let vpnGateGroups = Dictionary(grouping: displayNodes.filter {
+            (sources[$0.subscriptionID] ?? nil) == .vpnGate
+        }, by: \.subscriptionID)
+        for (id, members) in vpnGateGroups {
+            groups[id] = HarborVPNGateProbePolicy.topCandidates(in: members, evidence: input.evidence,
+                                                               supportsUDP: input.vpnGateSupportsUDP, now: now)
+        }
+        for (id, members) in groups {
             snapshot.subscriptionCounts[id] = addressCount(members)
             snapshot.subscriptionUsableCounts[id] = addressCount(
                 members.filter { usable.contains($0.id) }
@@ -306,7 +322,7 @@ struct HarborProxyWorkspaceView: View {
         }
         let visibleSource: [HarborProxyNode]
         switch filter.source {
-        case .subscription(let id): visibleSource = sourceNodes.filter { $0.subscriptionID == id }
+        case .subscription(let id): visibleSource = groups[id] ?? []
         case .favorites: visibleSource = favoriteNodes
         case .local: visibleSource = localNodes
         }
@@ -372,7 +388,7 @@ struct HarborProxyWorkspaceView: View {
         snapshot.regions = ["全部"] + priority.filter(names.contains)
             + names.subtracting(Set(priority)).sorted()
 
-        let vpnGateDelays = Dictionary(uniqueKeysWithValues: categoryNodes.compactMap { node -> (String, Int)? in
+        let vpnGateDelays = Dictionary(uniqueKeysWithValues: visibleSource.compactMap { node -> (String, Int)? in
             guard vpnGateCategories[node.id] != nil,
                   let delay = HarborVPNGateProbePolicy.lastMeasuredLatency(results[node.id], on: scope.vpnGateDisplayRouteID)
             else { return nil }
@@ -409,12 +425,18 @@ struct HarborProxyWorkspaceView: View {
                 node.protocolName.localizedCaseInsensitiveContains(query)
         }
         snapshot.filteredNodes = candidates
-        let latencyOrdered = HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(candidates, results: results.filter {
+        let rankedResults = results.filter {
             if vpnGateCategories[$0.key] != nil { return vpnGateDelays[$0.key] != nil }
             return usable.contains($0.key) || ($0.value.isConfirmedUnavailable && unavailable.contains($0.key))
-        })
-        let representatives = HarborProxyNodeDeduplication.onePerAddress(
-            latencyOrdered, prioritizing: [input.switchingNodeID, scope.activeID].compactMap { $0 })
+        }
+        let preferredIDs = [input.switchingNodeID, scope.activeID].compactMap { $0 }
+        func rankedAddresses(_ nodes: [HarborProxyNode]) -> [HarborProxyNode] {
+            let ranked = HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(nodes, results: rankedResults)
+            return HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: preferredIDs)
+        }
+        let representatives = rankedAddresses(candidates)
+        snapshot.sourceLatencyNodes = candidates.count == visibleSource.count
+            ? representatives : rankedAddresses(visibleSource)
         let ordered: [HarborProxyNode]
         switch filter.sortOrder {
         case .latency: ordered = representatives
@@ -555,6 +577,10 @@ struct HarborProxyWorkspaceView: View {
             }
         }
         .onChange(of: pageSize) { _, _ in page = 1 }
+        .onChange(of: proxy.measurementScope.preferredVPNGateRouteID) { _, _ in
+            if isVPNGateSource { page = 1 }
+            rebuildCatalog()
+        }
         .onChange(of: proxy.nodeServerLocations) { _, _ in
             if region != "全部" && !regions.contains(region) { region = "全部" }
         }
@@ -1301,7 +1327,7 @@ struct HarborProxyWorkspaceView: View {
             .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
             .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || !vpnGatePathAvailable)
             .help(vpnGatePathAvailable
-                  ? "更新官方志愿节点和家宽候选名单"
+                  ? "按官方总分筛选最多 \(HarborVPNGateProbePolicy.candidateLimit) 个志愿或家宽候选"
                   : "先连接普通节点，或选择直连")
             HarborProxyDropdown<HarborVPNGateConnectionPreference>(
                 title: preference == .direct ? "直连" : "当前节点", icon: "arrow.triangle.branch",
@@ -1320,11 +1346,11 @@ struct HarborProxyWorkspaceView: View {
 
     private func regionActions(compact: Bool) -> some View {
         let targets = isVPNGateSource ? (catalog.filter == catalogFilter ? catalog.filteredNodes : []) : batchNodes
-        let latencyTargets = isVPNGateSource && catalog.filter?.source == source ? sourceGroupNodes : targets
-        let targetAddressCount = targets.isEmpty ? 0
-            : (batchScope == .current ? catalog.visibleNodes.count : catalog.sourceAddressCount)
+        let latencyTargets = latencyBatchNodes
+        let targetAddressCount = latencyTargets.count
+        let routeMatchesCatalog = catalog.vpnGateRouteID == proxy.measurementScope.preferredVPNGateRouteID
         let hasTestableNode = isVPNGateSource
-            ? (proxy.mihomoInstalled && !latencyTargets.isEmpty)
+            ? (proxy.mihomoInstalled && routeMatchesCatalog && !latencyTargets.isEmpty)
             : latencyTargets.contains { proxy.supportsCore(for: $0) }
         let canTest = hasTestableNode && subscriptionWork == nil && !proxy.busy &&
             (!isVPNGateSource || (vpnGatePathAvailable && proxy.refreshingSubscriptionID == nil))
@@ -1357,11 +1383,7 @@ struct HarborProxyWorkspaceView: View {
                 .disabled(proxy.latencyStopping)
             } else {
                 Button {
-                    if isVPNGateSource, let groupID {
-                        testListedNodes(proxy.vpnGateCandidates(in: groupID).map(\.id))
-                    } else {
-                        testListedNodes(latencyTargets.map(\.id))
-                    }
+                    testListedNodes(latencyTargets.map(\.id))
                 } label: {
                     Label("测速", systemImage: "speedometer")
                         .font(.system(size: 10.5, weight: .medium))
@@ -1370,7 +1392,7 @@ struct HarborProxyWorkspaceView: View {
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.green, prominence: .secondary))
                 .disabled(!canTest)
-                .help(isVPNGateSource ? "测速该订阅的全部候选，包含所有分页和当前筛选未显示的节点"
+                .help(isVPNGateSource ? "测速本次入选的 \(latencyTargets.count) 个候选，包含所有分页"
                       : "对所选范围发起真实代理请求；缺少对应内核的配置会跳过，当前连接保持不变")
             }
 
@@ -1461,8 +1483,9 @@ struct HarborProxyWorkspaceView: View {
             case .updated:
                 listNotice = .init(title: "订阅已加载", icon: "checkmark.circle.fill", tint: HarborColors.green)
             case .filtered(let count):
-                listNotice = .init(title: "已筛选 \(count) 个候选地址",
-                                   icon: "checkmark.circle.fill", tint: HarborColors.green)
+                listNotice = .init(title: count == 0 ? "当前路线暂无符合条件的候选" : "已筛选 \(count) 个候选地址",
+                                   icon: count == 0 ? "info.circle" : "checkmark.circle.fill",
+                                   tint: count == 0 ? HarborColors.orange : HarborColors.green)
             case .failed:
                 listNotice = .init(title: isVPNGateSource ? "VPN Gate 筛选失败" : "订阅加载失败",
                                    icon: "exclamationmark.circle", tint: HarborColors.red, detail: proxy.detail)

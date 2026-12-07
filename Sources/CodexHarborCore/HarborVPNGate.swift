@@ -161,6 +161,7 @@ public enum HarborVPNGateConnectionPreference: String, CaseIterable, Codable, Se
 public enum HarborVPNGateProbePolicy {
     public enum CandidateKind: Equatable, Sendable { case volunteer, residential }
 
+    package static let candidateLimit = 30
     public static let downloadSampleBytes = 128 * 1024
     public static let minimumBytesPerSecond = 64 * 1024
     public static let resultLifetime: TimeInterval = 300
@@ -173,6 +174,28 @@ public enum HarborVPNGateProbePolicy {
         case .residential: return .residential
         default: return .volunteer
         }
+    }
+
+    package static func publisherScoreOrder(_ nodes: [HarborProxyNode]) -> [HarborProxyNode] {
+        nodes.sorted { ($0.vpnGateMetrics?.score ?? Int.min) > ($1.vpnGateMetrics?.score ?? Int.min) }
+    }
+
+    package static func topCandidates(in nodes: [HarborProxyNode], evidence: [String: HarborProxyNetworkEvidence],
+                                      supportsUDP: Bool, now: Date = .now) -> [HarborProxyNode] {
+        var selected: [HarborProxyNode] = []
+        var seen = Set<HarborProxyNodeDeduplication.ServerAddress>()
+        for node in publisherScoreOrder(nodes) {
+            let address = HarborProxyNodeDeduplication.ServerAddress(node)
+            guard !seen.contains(address),
+                  candidateKind(for: node, evidence: evidence[node.host], now: now) != nil,
+                  supportsUDP || node.network.lowercased() != "udp",
+                  (try? HarborNativeOpenVPN.outbound(for: node, name: "check", allowLegacyDefaults: true)) != nil
+            else { continue }
+            seen.insert(address)
+            selected.append(node)
+            if selected.count == candidateLimit { break }
+        }
+        return selected
     }
 
     /// The list displays the last measurement for one route. Age affects

@@ -158,17 +158,25 @@ public enum HarborProxyNodeDeduplication {
     }
 
     /// Keep one visible node per address from an already ranked list.
-    /// A pending or active selection may take priority at the same address.
+    /// A pending or active selection wins at its address, followed by a compatible profile.
     package static func onePerAddress(
-        _ rankedNodes: [HarborProxyNode], prioritizing preferredIDs: [String] = []
+        _ rankedNodes: [HarborProxyNode], prioritizing preferredIDs: [String] = [],
+        preferring supportedIDs: Set<String> = []
     ) -> [HarborProxyNode] {
         let preferred = preferredIDs.compactMap { id in rankedNodes.first { $0.id == id } }
         let preferredByAddress = Dictionary(preferred.map { (ServerAddress($0), $0.id) },
                                             uniquingKeysWith: { first, _ in first })
+        let supportedAddresses = supportedIDs.isEmpty ? [] : Set(rankedNodes.lazy.filter {
+            supportedIDs.contains($0.id)
+        }.map(ServerAddress.init))
         var seen = Set<ServerAddress>()
         return rankedNodes.filter { node in
             let address = ServerAddress(node)
-            if let preferredID = preferredByAddress[address], node.id != preferredID { return false }
+            if let preferredID = preferredByAddress[address] {
+                guard node.id == preferredID else { return false }
+            } else if supportedAddresses.contains(address), !supportedIDs.contains(node.id) {
+                return false
+            }
             return seen.insert(address).inserted
         }
     }

@@ -47,6 +47,13 @@ public enum HarborMihomoCatalog {
         "harbor-" + SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    package static func supportsConfiguration(_ node: HarborProxyNode) -> Bool {
+        if node.protocolName == "openvpn" {
+            return (try? HarborNativeOpenVPN.outbound(for: node, name: "check", allowLegacyDefaults: true)) != nil
+        }
+        return HarborIndependentWARP.isBuiltIn(node) || (try? outbound(for: node)) != nil
+    }
+
     public static func outbound(for node: HarborProxyNode) throws -> [String: Any] {
         if let options = node.mihomoOptions {
             var imported = try HarborMihomoImport.validatedOptions(options, for: node)

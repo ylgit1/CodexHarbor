@@ -936,6 +936,29 @@ struct HarborNetworkProxyTests {
             == ["fast", "other-port", "ipv6-variant"])
     }
 
+    @Test("A supported profile represents an address ahead of an unsupported profile")
+    func prefersSupportedAddressProfile() {
+        let compatible = HarborProxyNode(id: "supported", name: "VLESS WS", protocolName: "vless",
+            host: "relay.example.test", port: 443, credential: "87915982-93AA-44A7-8438-C1ED84CE3ED4",
+            network: "ws", security: "tls", path: "/relay")
+        var incompatible = compatible
+        incompatible.id = "unsupported"
+        incompatible.encryption = "unsupported-option"
+        var otherPort = incompatible
+        otherPort.id = "other-port"
+        otherPort.port = 8443
+
+        let ranked = [incompatible, compatible, otherPort]
+        let supportedIDs = Set(ranked.filter(HarborMihomoCatalog.supportsConfiguration).map(\.id))
+        #expect(supportedIDs == [compatible.id])
+        #expect(HarborProxyNodeDeduplication.onePerAddress(ranked, preferring: supportedIDs).map(\.id)
+            == [compatible.id, otherPort.id])
+        #expect(HarborProxyNodeDeduplication.onePerAddress([incompatible], preferring: supportedIDs).map(\.id)
+            == [incompatible.id])
+        #expect(HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: [incompatible.id],
+            preferring: supportedIDs).map(\.id) == [incompatible.id, otherPort.id])
+    }
+
     @Test("Combined catalog coalesces a shared endpoint without removing its subscription membership")
     func duplicateSubscriptionMembership() {
         let first = HarborProxyNode(id: "one", name: "first", protocolName: "vless",

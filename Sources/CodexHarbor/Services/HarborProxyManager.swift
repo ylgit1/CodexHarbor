@@ -1055,13 +1055,7 @@ final class HarborProxyManager: ObservableObject {
 
     private func availableCores() -> (HarborProxyNode) -> Bool {
         let native = mihomoInstalled
-        return { node in
-            guard native else { return false }
-            if node.protocolName == "openvpn" {
-                return (try? HarborNativeOpenVPN.outbound(for: node, name: "check", allowLegacyDefaults: true)) != nil
-            }
-            return HarborIndependentWARP.isBuiltIn(node) || (try? HarborMihomoCatalog.outbound(for: node)) != nil
-        }
+        return { native && HarborMihomoCatalog.supportsConfiguration($0) }
     }
 
     /// Restores the packaged runtime without downloading or changing system proxy.

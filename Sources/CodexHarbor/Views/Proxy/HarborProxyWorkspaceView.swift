@@ -430,9 +430,17 @@ struct HarborProxyWorkspaceView: View {
             return usable.contains($0.key) || ($0.value.isConfirmedUnavailable && unavailable.contains($0.key))
         }
         let preferredIDs = [input.switchingNodeID, scope.activeID].compactMap { $0 }
+        let supportedIDs: Set<String>
+        if visibleSource.count > snapshot.sourceAddressCount {
+            let sharedAddresses = Dictionary(grouping: visibleSource, by: ServerAddress.init).values
+            supportedIDs = Set(sharedAddresses.lazy.filter { $0.count > 1 }.joined()
+                .filter(HarborMihomoCatalog.supportsConfiguration).map(\.id))
+        } else {
+            supportedIDs = []
+        }
         func rankedAddresses(_ nodes: [HarborProxyNode]) -> [HarborProxyNode] {
             let ranked = HarborProxySubscriptionRefreshPolicy.initialLatencyOrder(nodes, results: rankedResults)
-            return HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: preferredIDs)
+            return HarborProxyNodeDeduplication.onePerAddress(ranked, prioritizing: preferredIDs, preferring: supportedIDs)
         }
         let representatives = rankedAddresses(candidates)
         snapshot.sourceLatencyNodes = candidates.count == visibleSource.count

@@ -23,9 +23,13 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [v0.1.44 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.44/Codex-Harbor-v0.1.44-local-arm64.dmg)
-- [v0.1.44 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.44)
-- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.44/SHA256SUMS)
+- [v0.1.45 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.45/Codex-Harbor-v0.1.45-local-arm64.dmg)
+- [v0.1.45 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.45)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.45/SHA256SUMS)
+
+**v0.1.45 更新**
+
+节点列表在同地址和端口的多份配置中优先选择 Mihomo 可加载的配置。普通订阅批量测速沿用同一份节点名单。
 
 **v0.1.44 更新**
 

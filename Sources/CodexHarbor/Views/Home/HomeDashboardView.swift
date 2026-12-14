@@ -15,11 +15,8 @@ struct HarborHomeDashboardView: View {
     let activeDisplayName: String
     let connected: Bool
     let accountExpiryText: String?
-    let accountExpiryColor: Color?
     let onManageConnections: (CodexConnectionKind?) -> Void
-    let onOpenLocalAccess: () -> Void
-    let onOpenNetworkProxy: () -> Void
-    let onOpenSettings: () -> Void
+    let onSelectProxy: () -> Void
 
     @State private var showingQuickSwitcher = false
     @State private var quickSelection: HarborQuickConnectionTarget?
@@ -37,9 +34,7 @@ struct HarborHomeDashboardView: View {
                 quickSelection = activeQuickConnectionTarget
                 showingQuickSwitcher = true
             },
-            onManageCodex: { onManageConnections(nil) },
-            onOpenLocalAccess: onOpenLocalAccess,
-            onOpenNetworkProxy: onOpenNetworkProxy
+            onSelectProxy: onSelectProxy
         )
         .popover(isPresented: $showingQuickSwitcher, arrowEdge: .top) {
             quickConnectionSwitcher
@@ -164,8 +159,7 @@ struct HarborHomeDashboardView: View {
         }
         .padding(18)
         .frame(width: 430)
-        .background(HarborColors.cardBackground)
-        .presentationBackground(HarborColors.cardBackground)
+        .harborSheetSurface()
     }
 
     private func sectionTitle(_ title: String) -> some View {

@@ -31,7 +31,7 @@ enum HarborColors {
     static let cardBorder = Color.primary.opacity(0.085)
 }
 
-/// Unified flat container. It never repaints for hover or starts animations.
+/// A static surface for views that can be repeated in long or scrolling lists.
 struct HarborCard<Content: View>: View {
     var padding: CGFloat = HarborSpacing.lg
     var interactive: Bool = true
@@ -40,14 +40,7 @@ struct HarborCard<Content: View>: View {
     var body: some View {
         content
             .padding(padding)
-            .background(
-                HarborColors.cardBackground,
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .stroke(HarborColors.cardBorder, lineWidth: 1)
-            }
+            .harborGlassSurface(radius: 15, raised: interactive)
     }
 }
 
@@ -56,18 +49,11 @@ struct HarborStatusBadge: View {
     let title: String
     let color: Color
     var pulses: Bool? = nil
+    @Environment(\.harborGlassEnabled) private var glass
 
     var body: some View {
-        HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(title).lineLimit(1)
-        }
-        .font(.system(size: 10, weight: .medium))
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 9)
-        .frame(height: 25)
-        .background(Color.primary.opacity(0.035), in: Capsule())
-        .accessibilityElement(children: .combine)
+        HarborCapsuleTag(title: title, leading: .dot(color),
+                        fill: glass ? color.opacity(0.12) : Color.primary.opacity(0.035))
     }
 }
 
@@ -94,23 +80,35 @@ private struct HarborActionButtonBody: View {
     let tint: Color
     let prominence: HarborActionButtonStyle.Prominence
     @Environment(\.isEnabled) private var enabled
+    @Environment(\.harborGlassEnabled) private var glass
+    @Environment(\.harborGlassMotionEnabled) private var motionEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovered = false
 
     var body: some View {
+        let palette = HarborGlassPalette(scheme: scheme)
+        let prominent = prominence == .prominent
+        let colored = tint == HarborColors.blue
+        let primaryColor = glass && colored ? palette.accent : tint
+        let animates = glass && motionEnabled && !reduceMotion && enabled
         configuration.label
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(prominence == .prominent ? Color.white : tint)
+            .font(.system(size: glass ? 12 : 11, weight: glass ? .semibold : .medium))
+            .foregroundStyle(prominent ? (glass && colored && palette.dark ? palette.solid : .white) : tint)
             .padding(.horizontal, 12)
-            .frame(minHeight: 32)
-            .background(
-                prominence == .prominent ? tint : Color.primary.opacity(0.035),
-                in: RoundedRectangle(cornerRadius: 8)
+            .frame(minHeight: glass ? 34 : 32)
+            .harborGlassSurface(
+                radius: glass ? 10 : 8,
+                tint: prominent ? primaryColor : (hovered ? palette.selected : palette.tint),
+                fallback: prominent ? tint : Color.primary.opacity(0.035),
+                raised: glass && (prominent || hovered)
             )
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(
-                        prominence == .prominent ? Color.clear : HarborColors.cardBorder,
-                        lineWidth: 1
-                    )
+            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .scaleEffect(animates ? (configuration.isPressed ? 0.98 : hovered ? 1.035 : 1) : 1)
+            .animation(animates ? .interpolatingSpring(stiffness: 390, damping: 29) : nil, value: hovered)
+            .animation(animates ? .easeOut(duration: 0.16) : nil, value: configuration.isPressed)
+            .onHover { inside in
+                if glass && enabled { hovered = inside }
             }
             .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.42)
     }
@@ -150,28 +148,13 @@ struct HarborSegmentControl<Value: Hashable>: View {
     @Binding var selection: Value
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(options.indices, id: \.self) { index in
-                let option = options[index]
-                Button {
-                    selection = option.0
-                } label: {
-                    Text(option.1)
-                        .font(.system(size: 11, weight: selection == option.0 ? .semibold : .medium))
-                        .foregroundStyle(selection == option.0 ? Color.primary : Color.secondary)
-                        .frame(minWidth: 48, maxWidth: .infinity, minHeight: 28)
-                        .background(
-                            selection == option.0 ? HarborColors.cardBackground : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selection == option.0 ? .isSelected : [])
-            }
+        HarborLiquidSelection(values: options.map(\.0), selection: selection, radius: 99,
+                              onSelect: { selection = $0 }) { value, selected in
+            HarborCapsuleLabel(title: options.first { $0.0 == value }?.1 ?? "", emphasized: selected)
+                .foregroundStyle(selected ? Color.primary : Color.secondary)
+                .frame(minWidth: 46, maxWidth: .infinity)
         }
-        .padding(3)
-        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 9))
-        .frame(height: 34)
+        .frame(minHeight: 39)
+        .accessibilityElement(children: .contain)
     }
 }

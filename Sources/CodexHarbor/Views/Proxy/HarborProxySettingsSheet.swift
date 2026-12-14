@@ -5,6 +5,8 @@ import SwiftUI
 struct HarborProxySettingsSheet: View {
     @ObservedObject var proxy: HarborProxyManager
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.harborGlassEnabled) private var glass
+    @Environment(\.colorScheme) private var scheme
     @State private var section: Section = .connection
     @State private var port = ""
     @State private var forcedDomains = ""
@@ -22,7 +24,7 @@ struct HarborProxySettingsSheet: View {
         case connection = "连接"
         case routing = "分流"
         case tests = "订阅与测速"
-        case startup = "应用启动"
+        case startup = "代理启动"
         case diagnostics = "连接诊断"
         case warp = "WARP 工具"
 
@@ -80,7 +82,7 @@ struct HarborProxySettingsSheet: View {
             .padding(.vertical, 13)
         }
         .frame(width: 742, height: 540)
-        .background(HarborColors.cardBackground)
+        .harborSheetSurface()
         .interactiveDismissDisabled(savingPort || applyingRouting)
         .sheet(isPresented: $showRouteDiagnostics) { HarborProxyRouteDiagnosticsSheet(proxy: proxy) }
         .onAppear {
@@ -88,38 +90,23 @@ struct HarborProxySettingsSheet: View {
             forcedDomains = proxy.forcedProxyDomains.joined(separator: "\n")
             directDomains = proxy.directProxyDomains.joined(separator: "\n")
             ordinaryTarget = proxy.ordinaryProbeTarget.absoluteString
-            proxy.refreshGUILoginStatus()
         }
     }
 
     private var sidebar: some View {
-        VStack(spacing: 5) {
-            ForEach(Section.allCases) { item in
-                Button {
-                    section = item
-                } label: {
-                    HStack(spacing: 9) {
-                        Image(systemName: item.icon)
-                            .frame(width: 17)
-                            .foregroundStyle(section == item ? HarborColors.blue : .secondary)
-                        Text(item.rawValue)
-                        Spacer(minLength: 0)
-                    }
-                    .font(.system(size: 12, weight: section == item ? .semibold : .medium))
-                    .padding(.horizontal, 10)
-                    .frame(height: 35)
-                    .background(section == item ? HarborColors.blue.opacity(0.10) : .clear,
-                                in: RoundedRectangle(cornerRadius: 8))
-                    .contentShape(RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
-                .accessibilityAddTraits(section == item ? .isSelected : [])
+        VStack(spacing: 0) {
+            HarborLiquidSelection(values: Section.allCases, selection: section, axis: .vertical,
+                                  spacing: 5, inset: 1, radius: 99, showsTrack: false,
+                                  onSelect: { section = $0 }) { item, selected in
+                HarborCapsuleLabel(title: item.rawValue, leading: .symbol(item.icon), emphasized: selected)
+                    .foregroundStyle(selected ? HarborColors.blue : .secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Spacer(minLength: 0)
         }
-        .padding(12)
-        .frame(width: 156)
-        .background(HarborColors.background)
+        .padding(11)
+        .frame(width: 145)
+        .background(glass ? HarborGlassPalette(scheme: scheme).tint : HarborColors.background)
     }
 
     @ViewBuilder private var sectionContent: some View {
@@ -276,16 +263,6 @@ struct HarborProxySettingsSheet: View {
     private var startupSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             settingsGroup {
-                settingRow("登录时打开主界面") {
-                    Toggle("登录时打开主界面", isOn: Binding(
-                        get: { proxy.guiLoginEnabled },
-                        set: { enabled in Task { await proxy.configureGUILogin(enabled) } }
-                    ))
-                    .toggleStyle(.switch)
-                    .labelsHidden()
-                    .disabled(proxy.guiLoginChanging)
-                }
-                Divider()
                 settingRow("启动时恢复上次的普通节点", detail: "手动断开后，下次启动等待选点。") {
                     Toggle("启动时恢复上次节点", isOn: Binding(
                         get: { proxy.resumeNativeSelectionOnLaunch },

@@ -50,6 +50,15 @@ struct AppShellView: View {
     private let networkProxy = HarborProxyManager.shared
 
     @State private var mainPage: HarborMainPage = .home
+    @State private var proxyEntry: HarborProxyWorkspaceEntry?
+    @State private var settingsSection: HarborSettingsSection = .general
+    @State private var showingRecentActivity = false
+    @State private var didSetStartupPage = false
+    @AppStorage(HarborAppearance.preferenceKey) private var appearance: HarborAppearance = .system
+    @AppStorage(HarborAppearance.glassPreferenceKey) private var glass = true
+    @AppStorage(HarborAppearance.glassMotionPreferenceKey) private var glassMotion = true
+    @AppStorage("com.codexharbor.startup.page") private var startupPage: HarborStartupPage = .workbench
+    @AppStorage("com.codexharbor.workspace.lastPage") private var lastWorkspacePage: HarborMainPage = .home
     @State private var catalogFilter: ConnectionCatalogFilter = .all
     @State private var libraryMode: CodexConnectionKind = .account
 
@@ -77,7 +86,11 @@ struct AppShellView: View {
 
     var body: some View {
         content
-            .background(Color(nsColor: .textBackgroundColor))
+            .sheet(isPresented: $showingRecentActivity) {
+                HarborRecentActivitySheet(entries: Array(model.logs.reversed())) {
+                    showingRecentActivity = false
+                }
+            }
             .sheet(isPresented: $showsActivationSheet) {
                 HarborHostedKeySheet(
                     model: model,
@@ -197,45 +210,45 @@ struct AppShellView: View {
             }
             .onAppear {
                 HarborApprovalPanelController.shared.start()
+                if !didSetStartupPage {
+                    didSetStartupPage = true
+                    if startupPage == .lastUsed, lastWorkspacePage != .settings {
+                        selectMainPage(lastWorkspacePage)
+                    }
+                }
             }
+            .onChange(of: mainPage) { _, page in
+                if page != .settings { lastWorkspacePage = page }
+            }
+            .environment(\.harborGlassEnabled, glass)
+            .environment(\.harborGlassMotionEnabled, glassMotion)
+            .preferredColorScheme(appearance.colorScheme)
     }
 
     private var content: some View {
-        GeometryReader { viewport in
-                HStack(alignment: .top, spacing: 0) {
-                HarborSidebarView(
-                    selection: mainPage,
-                    onSelect: selectMainPage
-                )
-                .frame(width: 224)
-
-                Divider()
-                    .opacity(0.45)
-
-                ZStack {
-                    HarborColors.background
-                        .ignoresSafeArea()
-
-                    Group {
-                        switch mainPage {
-                        case .home:
-                            homeDashboard
-                        case .connections:
-                            connectionManagementPage
-                        case .analytics:
-                            HarborAnalyticsView(model: model)
-                        case .localAccess:
-                            localAccessPage
-                        case .networkProxy:
-                            HarborProxyWorkspaceView(proxy: networkProxy)
-                        case .settings:
-                            HarborSettingsView(model: model, bridge: chatGPTBridge)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                }
-        }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        HarborGlassWorkspace(
+            page: mainPage, onSelect: selectMainPage,
+            onShowActivity: { showingRecentActivity = true }
+        ) {
+            switch mainPage {
+            case .home:
+                homeDashboard
+            case .connections:
+                connectionManagementPage
+            case .analytics:
+                HarborAnalyticsView(model: model)
+            case .localAccess:
+                localAccessPage
+            case .networkProxy:
+                HarborProxyWorkspaceView(proxy: networkProxy, entry: proxyEntry)
+                    .id(proxyEntry?.id)
+            case .settings:
+                HarborSettingsView(bridge: chatGPTBridge, section: $settingsSection, appearance: $appearance,
+                                   glass: $glass, glassMotion: $glassMotion, startupPage: $startupPage,
+                                   onConfigure: { openLocalConfiguration($0) },
+                                   onAddRoot: { showingRootPicker = true },
+                                   onRemoveRoot: { rootToRemove = $0 })
+            }
         }
         .frame(minWidth: 1024, minHeight: 640, alignment: .top)
     }
@@ -250,24 +263,20 @@ struct AppShellView: View {
             accountExpiryText: effectiveConnectionKind == .account
                 ? activeAccountExpiryNotice?.text
                 : nil,
-            accountExpiryColor: effectiveConnectionKind == .account
-                ? activeAccountExpiryNotice?.color
-                : nil,
             onManageConnections: { kind in
                 showingConnectionDetail = false
                 catalogFilter = catalogFilter(for: kind)
                 mainPage = .connections
             },
-            onOpenLocalAccess: {
-                mainPage = .localAccess
-            },
-            onOpenNetworkProxy: {
-                mainPage = .networkProxy
-            },
-            onOpenSettings: {
-                mainPage = .settings
+            onSelectProxy: {
+                openProxy(subscriptionID: (networkProxy.automaticMember ?? networkProxy.activeNode)?.subscriptionID)
             }
         )
+    }
+
+    private func openProxy(subscriptionID: String?) {
+        proxyEntry = HarborProxyWorkspaceEntry(subscriptionID: subscriptionID)
+        mainPage = .networkProxy
     }
 
     @ViewBuilder
@@ -440,6 +449,7 @@ struct AppShellView: View {
 
     private func selectMainPage(_ page: HarborMainPage) {
         mainPage = page
+        if page == .networkProxy { proxyEntry = nil }
         if page == .connections {
             showingConnectionDetail = false
             catalogFilter = .all

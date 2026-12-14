@@ -71,6 +71,9 @@ private struct HarborMainWindowBehavior: NSViewRepresentable {
             HarborApplicationDelegate.mainWindow = window
             Task { @MainActor [weak self, weak window] in
                 guard let self, let window, self.window === window, window.delegate !== self else { return }
+                window.styleMask.insert(.fullSizeContentView)
+                window.titlebarAppearsTransparent = true
+                window.titleVisibility = .hidden
                 self.sceneDelegate = window.delegate
                 window.delegate = self
             }
@@ -153,7 +156,7 @@ struct CodexHarborApp: App {
                 .background(HarborMainWindowBehavior())
                 .task { await model.bootstrap() }
         }
-        .defaultSize(width: 1280, height: 800)
+        .defaultSize(width: 1280, height: 720)
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
 

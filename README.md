@@ -23,9 +23,13 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [v0.1.45 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.45/Codex-Harbor-v0.1.45-local-arm64.dmg)
-- [v0.1.45 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.45)
-- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.45/SHA256SUMS)
+- [v0.1.46 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.46/Codex-Harbor-v0.1.46-local-arm64.dmg)
+- [v0.1.46 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.46)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.46/SHA256SUMS)
+
+**v0.1.46 更新**
+
+工作台、侧栏和主要页面采用液态玻璃样式，设置集中到同一入口。「工作台」和「设置」与窗口控制按钮共用顶栏。网络代理统一订阅列表布局，精简连接区操作，支持在列表内直接搜索节点。
 
 **v0.1.45 更新**
 

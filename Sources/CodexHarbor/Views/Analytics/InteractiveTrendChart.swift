@@ -17,7 +17,6 @@ struct HarborInteractiveTrendChart: View {
 
     @State private var selectedIndex: Int?
     @State private var hiddenSeries: Set<String> = []
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var visibleSeries: [HarborTrendSeriesData] {
         series.filter { !hiddenSeries.contains($0.id) }
@@ -124,8 +123,40 @@ struct HarborInteractiveTrendChart: View {
                     )
                 )
             }
+            .chartOverlay { proxy in
+                GeometryReader { geometry in
+                    if let plotAnchor = proxy.plotFrame {
+                        let plotFrame = geometry[plotAnchor]
+                        ZStack(alignment: .topLeading) {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onContinuousHover { phase in
+                                    switch phase {
+                                    case .active(let location) where plotFrame.contains(location):
+                                        updateSelection(locationX: location.x, plotFrame: plotFrame)
+                                    default:
+                                        if selectedIndex != nil { selectedIndex = nil }
+                                    }
+                                }
+                            if let index = selectedIndex, labels.indices.contains(index) {
+                                let x = selectionX(index: index, plotFrame: plotFrame)
+                                Group {
+                                    Rectangle()
+                                        .fill(Color.secondary.opacity(0.28))
+                                        .frame(width: 1, height: plotFrame.height)
+                                        .offset(x: x, y: plotFrame.minY)
+                                    selectionDots(index: index, proxy: proxy, plotFrame: plotFrame)
+                                    tooltip(index: index)
+                                        .offset(x: tooltipX(selectionX: x, plotFrame: plotFrame), y: plotFrame.minY + 5)
+                                }
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                            }
+                        }
+                    }
+                }
+            }
             .frame(height: height)
-
         }
     }
 
@@ -159,28 +190,10 @@ struct HarborInteractiveTrendChart: View {
                 hiddenSeries.insert(item.id)
             }
         } label: {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(item.color)
-                    .frame(width: 7, height: 7)
-                Text(item.title)
-                    .font(.system(size: 9.5, weight: .semibold))
-            }
-            .foregroundStyle(hidden ? Color.secondary : item.color)
-            .padding(.horizontal, 8)
-            .frame(height: 23)
-            .background(
-                (hidden ? Color.secondary : item.color).opacity(hidden ? 0.045 : 0.075),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .stroke(
-                        (hidden ? Color.secondary : item.color)
-                            .opacity(hidden ? 0.09 : 0.18)
-                    )
-            )
-            .opacity(hidden ? 0.50 : 1)
+            HarborCapsuleTag(title: item.title, leading: .dot(item.color),
+                            color: hidden ? .secondary : item.color,
+                            fill: item.color.opacity(hidden ? 0.045 : 0.10))
+                .opacity(hidden ? 0.55 : 1)
         }
         .buttonStyle(HarborInteractivePlainButtonStyle(tint: Color.primary, cornerRadius: 9))
         .help(hidden ? "显示\(item.title)" : "隐藏\(item.title)")
@@ -212,15 +225,7 @@ struct HarborInteractiveTrendChart: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .frame(minWidth: compact ? 138 : 160)
-        .background(
-            HarborColors.cardBackground,
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.primary.opacity(0.08))
-        )
-        .shadow(color: .black.opacity(0.10), radius: 12, y: 6)
+        .harborGlassSurface(radius: 10)
     }
 
     private func updateSelection(locationX: CGFloat, plotFrame: CGRect) {

@@ -1,5 +1,4 @@
 import SwiftUI
-import AppKit
 
 enum HarborMainPage: String, CaseIterable, Identifiable {
     case home
@@ -38,96 +37,43 @@ struct HarborSidebarView: View {
     let selection: HarborMainPage
     let onSelect: (HarborMainPage) -> Void
 
-    private static let appIcon: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
+    @Environment(\.harborGlassEnabled) private var glass
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 11) {
-                if let icon = Self.appIcon {
-                    Image(nsImage: icon)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: 32, height: 32)
-                } else {
-                    Image(systemName: "shippingbox.fill")
-                        .foregroundStyle(HarborColors.blue)
-                        .frame(width: 32, height: 32)
-                }
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Codex Harbor")
-                        .font(.system(size: 14, weight: .semibold))
-                    Text("开发控制中心")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+        let palette = HarborGlassPalette(scheme: scheme)
+        VStack(alignment: .leading, spacing: 8) {
+            HarborLiquidSelection(
+                values: [.connections, .analytics, .localAccess, .networkProxy],
+                selection: selection, axis: .vertical, spacing: 7, inset: 2,
+                radius: 99, showsTrack: false, onSelect: onSelect
+            ) { page, selected in
+                HarborCapsuleLabel(title: page.title, leading: .symbol(page.icon),
+                                   size: .navigation, emphasized: selected)
+                    .foregroundStyle(selected ? palette.accent : palette.muted)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 18)
-            .frame(height: 86)
-
-            Text("工作空间")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.tertiary)
-                .padding(.leading, 20)
-                .padding(.bottom, 10)
-
-            VStack(spacing: 4) {
-                row(.home)
-                row(.connections)
-                row(.analytics)
-                row(.localAccess)
-                row(.networkProxy)
-            }
-            .padding(.horizontal, 10)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("侧栏导航")
 
             Spacer(minLength: 12)
-            Divider()
-                .opacity(0.45)
-                .padding(.horizontal, 16)
-            row(.settings)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 12)
+            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                Rectangle().fill(palette.hairline).frame(height: 1).padding(.horizontal, 4)
+                HarborCapsuleLabel(title: "版本 \(version)", leading: .symbol("rectangle.stack"), size: .small)
+                    .foregroundStyle(palette.muted)
+            }
         }
+        .padding(.top, 16)
+        .padding(.bottom, 8)
+        .padding(.horizontal, 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(HarborColors.sidebarBackground)
-    }
-
-    private func row(_ page: HarborMainPage) -> some View {
-        let selected = selection == page
-        return Button {
-            // Navigation changes immediately; no spring or cross-page animation.
-            onSelect(page)
-        } label: {
-            HStack(spacing: 11) {
-                Image(systemName: page.icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(width: 18)
-                    .foregroundStyle(selected ? HarborColors.blue : Color.secondary)
-                Text(page.title)
-                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 0)
+        .background {
+            if glass {
+                LinearGradient(colors: [palette.tint, palette.panel, palette.tint],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            } else {
+                HarborColors.sidebarBackground
             }
-            .padding(.horizontal, 13)
-            .frame(height: 40)
-            .background(
-                selected ? HarborColors.blue.opacity(0.09) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 9)
-            )
-            .overlay(alignment: .leading) {
-                if selected {
-                    RoundedRectangle(cornerRadius: 2)
-                        .fill(HarborColors.blue)
-                        .frame(width: 3, height: 21)
-                        .padding(.leading, 2)
-                }
-            }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

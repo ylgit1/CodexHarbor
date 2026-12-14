@@ -3,7 +3,12 @@ import AppKit
 import ChatGPTBridgeCore
 
 struct HarborLocalAccessView: View {
+    enum Presentation {
+        case status, configuration
+    }
+
     @ObservedObject var bridge: ChatGPTBridgeViewModel
+    var presentation: Presentation = .status
     let onConfigure: (BridgeTransportMode) -> Void
     let onAddRoot: () -> Void
     let onRemoveRoot: (String) -> Void
@@ -17,21 +22,34 @@ struct HarborLocalAccessView: View {
 
     var body: some View {
         ZStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    headerSection
-                    connectionOverview
-                    actionBar
+            if presentation == .configuration {
+                VStack(alignment: .leading, spacing: 15) {
                     transportSection
                     allowedRootsSection
+                    HarborCard(padding: 13) {
+                        HStack {
+                            Text("ChatGPT 桌面端").font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            chatGPTSettingsButton(enabled: !bridge.isWorking && !bridge.isSwitchingTransport)
+                        }
+                    }
                 }
-                .frame(maxWidth: 1240, alignment: .topLeading)
-                .padding(.horizontal, 28)
-                .padding(.top, 25)
-                .padding(.bottom, 32)
-                .frame(maxWidth: .infinity, alignment: .top)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 15) {
+                        headerSection
+                        connectionOverview
+                        actionBar
+                        transportSection
+                    }
+                    .frame(maxWidth: 1240, alignment: .topLeading)
+                    .padding(.horizontal, 26)
+                    .padding(.top, 24)
+                    .padding(.bottom, 32)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                }
+                .scrollIndicators(.automatic)
             }
-            .scrollIndicators(.automatic)
 
             if let operation {
                 // 操作进行时只压暗主页面；弹窗作为独立前景层保持亮色，避免整页一起发灰。
@@ -101,7 +119,9 @@ struct HarborLocalAccessView: View {
     private var headerSection: some View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("ChatGPT 接入").font(.system(size: 23, weight: .semibold))
+                Text("ChatGPT 接入")
+                    .font(.system(size: 23, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
                 Text("管理接入服务、连接方式与授权目录")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
@@ -118,15 +138,12 @@ struct HarborLocalAccessView: View {
     private var connectionOverview: some View {
         let running = bridge.agentRunning || bridge.runtime.agent == .starting
         let ready = running && bridge.overallReady
-        let locked = operation != nil || bridge.isWorking ||
-            bridge.isSwitchingTransport || bridge.isDiagnosing
-
-        return VStack(alignment: .leading, spacing: 17) {
-            HStack(alignment: .center, spacing: 15) {
+        return VStack(alignment: .leading, spacing: 13) {
+            HStack(alignment: .center, spacing: 11) {
                 Image(systemName: ready ? "checkmark.shield.fill" : "network")
                     .font(.system(size: 22, weight: .medium))
                     .foregroundStyle(ready ? HarborColors.green : HarborColors.blue)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 48, height: 48)
                     .background(
                         (ready ? HarborColors.green : HarborColors.blue).opacity(0.075),
                         in: RoundedRectangle(cornerRadius: 12)
@@ -134,7 +151,7 @@ struct HarborLocalAccessView: View {
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text(ready ? "服务已就绪" : (running ? "正在建立连接" : "服务尚未启动"))
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                     Text(running
                         ? "正在使用 \(bridge.configuration.transportMode.displayName)"
                         : "选择连接方式并启动，向 ChatGPT 提供本地工具")
@@ -145,9 +162,6 @@ struct HarborLocalAccessView: View {
 
                 Spacer(minLength: 12)
 
-                // The existing configuration action lives here instead of
-                // competing with routine controls in the toolbar.
-                chatGPTSettingsButton(enabled: !locked)
             }
 
             Divider().opacity(0.48)
@@ -178,13 +192,11 @@ struct HarborLocalAccessView: View {
                 overviewMetric("工具数量", bridge.runtime.toolCatalogCount.map(String.init) ?? "—")
             }
         }
-        .padding(19)
+        .padding(.horizontal, 17)
+        .padding(.vertical, 16)
+        .frame(minHeight: 159)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            HarborColors.cardBackground,
-            in: RoundedRectangle(cornerRadius: 12)
-        )
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(HarborColors.cardBorder))
+        .harborGlassSurface(radius: 15)
     }
 
     private func overviewState(_ label: String, title: String, ready: Bool) -> some View {
@@ -231,11 +243,11 @@ struct HarborLocalAccessView: View {
                 headerControls
             }
         }
-        .padding(.horizontal, 17)
-        .padding(.vertical, 13)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(minHeight: 57)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HarborColors.cardBackground, in: RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(HarborColors.cardBorder))
+        .harborGlassSurface(radius: 15)
     }
 
     private var headerControls: some View {
@@ -433,14 +445,16 @@ struct HarborLocalAccessView: View {
     private var transportSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("连接方式")
+                Text(presentation == .configuration ? "连接配置" : "连接方式")
                     .font(.system(size: 14, weight: .semibold))
-                Text("选择连接方式；配置和删除操作位于对应卡片中。")
+                Text(presentation == .configuration
+                     ? "保存本地管道和公网 HTTPS 的连接参数。"
+                     : "选择连接方式，然后从上方启动或切换。")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
 
-            HStack(alignment: .top, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
                 transportCard(.secureTunnel)
                 transportCard(.httpsCompatibility)
             }
@@ -460,9 +474,9 @@ struct HarborLocalAccessView: View {
             || bridge.isDiagnosing
         let status = transportStatus(configured: configured, active: active, ready: ready)
 
-        return HarborCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 13) {
-                HStack(spacing: 12) {
+        return HarborCard(padding: 13) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 9) {
                     Image(systemName: mode == .secureTunnel
                         ? "point.3.connected.trianglepath.dotted"
                         : "icloud.fill")
@@ -483,7 +497,7 @@ struct HarborLocalAccessView: View {
                             .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     HarborStatusBadge(
                         title: status.title,
@@ -492,31 +506,28 @@ struct HarborLocalAccessView: View {
                     )
                 }
 
-                HStack(spacing: 8) {
-                    // The badge conveys runtime state; the outline conveys
-                    // which mode is selected for the header actions.
-                    Spacer(minLength: 0)
-
-                    Button {
-                        onConfigure(mode)
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .frame(width: 18, height: 18)
-                    }
-                    .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-                    .disabled(interactionLocked)
-                    .help(configured ? "配置" : "开始配置")
-
-                    if configured {
+                if presentation == .configuration {
+                    HStack(spacing: 8) {
+                        Spacer(minLength: 0)
                         Button {
-                            deletionTarget = mode
+                            onConfigure(mode)
                         } label: {
-                            Image(systemName: "trash")
-                                .frame(width: 18, height: 18)
+                            Label(configured ? "编辑配置" : "添加配置", systemImage: "slider.horizontal.3")
                         }
-                        .buttonStyle(HarborActionButtonStyle(tint: HarborColors.red, prominence: .secondary))
+                        .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
                         .disabled(interactionLocked)
-                        .help("删除配置")
+
+                        if configured {
+                            Button {
+                                deletionTarget = mode
+                            } label: {
+                                Image(systemName: "trash")
+                                    .frame(width: 18, height: 18)
+                            }
+                            .buttonStyle(HarborActionButtonStyle(tint: HarborColors.red, prominence: .secondary))
+                            .disabled(interactionLocked)
+                            .accessibilityLabel("删除\(mode.displayName)配置")
+                        }
                     }
                 }
 
@@ -551,20 +562,22 @@ struct HarborLocalAccessView: View {
             }
             // Reserve the same vertical space for both transport cards.
             // The tunnel card can display an extra proxy detail row.
-            .frame(minHeight: 124, alignment: .topLeading)
+            .frame(minHeight: presentation == .configuration ? 109 : 62, alignment: .topLeading)
         }
         .overlay(
-            RoundedRectangle(cornerRadius: HarborRadius.card, style: .continuous)
-                .stroke(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(
                     selected ? HarborColors.blue.opacity(0.75) : Color.clear,
-                    lineWidth: selected ? 1.4 : 0
+                    lineWidth: 1
                 )
+                .allowsHitTesting(false)
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            guard !interactionLocked else { return }
+            guard presentation == .status, !interactionLocked else { return }
             selectedMode = mode
         }
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .frame(maxWidth: .infinity)
     }
 

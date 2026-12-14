@@ -19,31 +19,21 @@ struct HarborProxyDropdown<Value: Hashable>: View {
     let onSelect: (Value) -> Void
     @State private var expanded = false
     @State private var hovered: Value?
+    @Environment(\.harborGlassEnabled) private var glass
+    @Environment(\.colorScheme) private var scheme
+
+    private var palette: HarborGlassPalette { HarborGlassPalette(scheme: scheme) }
 
     var body: some View {
         Button {
             expanded.toggle()
         } label: {
-            HStack(spacing: compact ? 5 : 7) {
-                if let icon {
-                    Image(systemName: icon)
-                        .foregroundStyle(HarborColors.blue)
-                }
-                Text(title).lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-                    .foregroundStyle(.secondary)
-            }
-            .font(.system(size: compact ? 10 : 11.5, weight: .medium))
-            .padding(.horizontal, compact ? 7 : 10)
-            .frame(height: compact ? 24 : 32)
-            .background(expanded ? selectionBackground : Color.primary.opacity(0.035),
-                        in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(expanded ? HarborColors.blue.opacity(0.27) : HarborColors.cardBorder)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8))
+            HarborCapsuleLabel(title: title, leading: icon.map { .symbol($0) },
+                               trailing: .symbol("chevron.down"), size: compact ? .small : .regular)
+            .harborGlassSurface(radius: 99, tint: expanded ? palette.selected : palette.tint,
+                                fallback: expanded ? selectionBackground : Color.primary.opacity(0.035),
+                                raised: false)
+            .contentShape(Capsule())
         }
         .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
         .accessibilityLabel(accessibilityTitle ?? title)
@@ -61,11 +51,12 @@ struct HarborProxyDropdown<Value: Hashable>: View {
             }
             .padding(6)
             .frame(width: menuWidth)
+            .background(glass ? palette.menu : HarborColors.cardBackground)
             .onExitCommand { expanded = false }
         }
     }
 
-    private var selectionBackground: Color { HarborColors.blue.opacity(0.09) }
+    private var selectionBackground: Color { glass ? palette.selected : HarborColors.blue.opacity(0.09) }
 
     private var choiceList: some View {
         VStack(spacing: 2) {

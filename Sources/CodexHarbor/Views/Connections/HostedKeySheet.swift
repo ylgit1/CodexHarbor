@@ -71,6 +71,7 @@ struct HarborHostedKeySheet: View {
         }
         .padding(26)
         .frame(width: 500, height: 330)
+        .harborSheetSurface()
         .onExitCommand(perform: onClose)
     }
 

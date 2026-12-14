@@ -39,7 +39,7 @@ let package = Package(
         .executableTarget(
             name: "CodexHarbor",
             dependencies: ["CodexHarborCore", "ChatGPTBridgeCore", "HarborProxyRuntime"],
-            resources: [.process("Resources/ProxyFlags")]
+            resources: [.process("Resources/ProxyFlags"), .process("Resources/LiquidGlass")]
         ),
         .executableTarget(
             name: "HarborChatGPTAgent",

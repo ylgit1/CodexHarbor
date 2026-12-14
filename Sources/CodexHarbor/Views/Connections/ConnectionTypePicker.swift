@@ -50,6 +50,7 @@ struct HarborConnectionTypePicker: View {
         }
         .padding(24)
         .frame(width: 650)
+        .harborSheetSurface()
         .onExitCommand(perform: onClose)
     }
 
@@ -91,7 +92,7 @@ struct HarborConnectionTypePicker: View {
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 150, alignment: .topLeading)
-            .background(HarborColors.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+            .harborGlassSurface(radius: 12, raised: false)
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.20)))
             .contentShape(Rectangle())
         }

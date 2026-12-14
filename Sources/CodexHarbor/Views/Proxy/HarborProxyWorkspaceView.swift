@@ -5,17 +5,18 @@ import CodexHarborCore
 
 private typealias ServerAddress = HarborProxyNodeDeduplication.ServerAddress
 
+struct HarborProxyWorkspaceEntry: Identifiable {
+    let id = UUID()
+    let subscriptionID: String?
+}
+
 /// Workspace for managing proxy subscriptions and connections.
 struct HarborProxyWorkspaceView: View {
     @ObservedObject var proxy: HarborProxyManager
     @State private var sourceSelection: CatalogSource?
     @State private var favorites: Set<String> = []
     @State private var keyword = ""
-    @State private var category: NodeCategory = .all
     @State private var region = "全部"
-    @State private var protocolFilter = "全部"
-    @State private var latencyFilter = "全部"
-    @State private var sortOrder: NodeSort = .latency
     @State private var showUnavailable = true
     @State private var batchScope: BatchScope = .current
     // The table keeps its last committed ordering while a batch is running.
@@ -23,7 +24,7 @@ struct HarborProxyWorkspaceView: View {
     @State private var page = 1
     @State private var pageSize = 10
     @AppStorage("com.codexharbor.proxy.gridMode")
-    private var gridMode = false
+    private var gridMode = true
     @State private var editor: Editor?
     @State private var showProxySettings = false
     @State private var subscriptionName = ""
@@ -45,7 +46,10 @@ struct HarborProxyWorkspaceView: View {
     @AppStorage("com.codexharbor.proxy.nodeNameColumnWidth")
     private var nodeNameColumnWidth = 230.0
     @State private var nodeNameDragStart: Double?
-    @FocusState private var nodeSearchFocused: Bool
+    @Environment(\.harborGlassEnabled) private var glass
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var palette: HarborGlassPalette { HarborGlassPalette(scheme: colorScheme) }
 
     // Heavy catalog work is consolidated into a single cached presentation.
     // While a latency or GeoIP batch publishes individual progress updates,
@@ -66,17 +70,16 @@ struct HarborProxyWorkspaceView: View {
         var sourceNodes: [HarborProxyNode] = []
         var sourceLatencyNodes: [HarborProxyNode] = []
         var sourceAddressCount = 0
-        var categoryAddressCount = 0
+        var availableAddressCount = 0
         var visibleNodes: [HarborProxyNode] = []
-        var categoryByID: [String: NodeCategory] = [:]
-        var categoryCounts: [NodeCategory: Int] = [:]
+        var vpnGateCandidateIDs: Set<String> = []
+        var residentialFeedIDs: Set<String> = []
         var regionCounts: [String: Int] = [:]
         var subscriptionCounts: [String: Int] = [:]
         var subscriptionUsableCounts: [String: Int] = [:]
         var localNodeCount = 0
         var favoriteCount = 0
         var unavailableCount = 0
-        var protocols: [String] = ["全部"]
         var regions: [String] = ["全部"]
         var vpnGateRouteID: String?
 
@@ -99,14 +102,6 @@ struct HarborProxyWorkspaceView: View {
         var detail: String = ""
     }
 
-    private enum NodeCategory: String, CaseIterable, Sendable {
-        case all = "全部"
-        case residential = "住宅候选"
-        case homeBroadband = "家宽"
-        case volunteer = "志愿节点"
-        case custom = "自定义"
-    }
-
     private enum Editor: String, Identifiable {
         case subscription, editSubscription, links, importChoice
         var id: String { rawValue }
@@ -123,23 +118,25 @@ struct HarborProxyWorkspaceView: View {
         case all = "全部"
     }
 
-    private enum NodeSort: String, CaseIterable, Sendable {
-        case latency = "真实延迟"
-        case download = "下载速度"
-        case lastSuccess = "最近成功"
-        case name = "节点名称"
-        case region = "地区"
-    }
-
     private let favoritesKey = HarborProxyManager.favoriteNodeIDsKey
     private let nodePortColumnWidth: CGFloat = 42
     private let subscriptionTints: [Color] = [
         HarborColors.blue, HarborColors.green, HarborColors.orange, HarborColors.purple
     ]
 
+    init(proxy: HarborProxyManager, entry: HarborProxyWorkspaceEntry? = nil) {
+        self.proxy = proxy
+        if let id = entry?.subscriptionID {
+            if id.isEmpty {
+                _sourceSelection = State(initialValue: .local)
+            } else if proxy.subscriptions.contains(where: { $0.id == id }) {
+                _sourceSelection = State(initialValue: .subscription(id))
+            }
+        }
+    }
+
     private var sourceGroupNodes: [HarborProxyNode] { catalog.sourceNodes }
     private var unavailableCount: Int { catalog.unavailableCount }
-    private var protocols: [String] { catalog.protocols }
     private var regions: [String] { catalog.regions }
 
     private var source: CatalogSource {
@@ -159,18 +156,13 @@ struct HarborProxyWorkspaceView: View {
     private struct CatalogFilter: Equatable, Sendable {
         let source: CatalogSource
         let keyword: String
-        let category: NodeCategory
         let region: String
-        let protocolFilter: String
-        let latencyFilter: String
-        let sortOrder: NodeSort
         let showUnavailable: Bool
     }
 
     private struct CatalogInput: Sendable {
         let nodes: [HarborProxyNode]
         let results: [String: HarborProxyProbeResult]
-        let downloads: [String: HarborProxyDownloadObservation]
         let subscriptions: [HarborProxySubscription]
         let evidence: [String: HarborProxyNetworkEvidence]
         let vpnGateSupportsUDP: Bool
@@ -184,10 +176,7 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private var catalogFilter: CatalogFilter {
-        CatalogFilter(source: source, keyword: keyword,
-                      category: category, region: region, protocolFilter: protocolFilter,
-                      latencyFilter: latencyFilter, sortOrder: isVPNGateSource ? .latency : sortOrder,
-                      showUnavailable: showUnavailable)
+        CatalogFilter(source: source, keyword: keyword, region: region, showUnavailable: showUnavailable)
     }
 
     private var batchNodes: [HarborProxyNode] {
@@ -202,16 +191,6 @@ struct HarborProxyWorkspaceView: View {
         guard let existing = catalog.filter, existing.source == source else { return [] }
         if isVPNGateSource || batchScope == .all { return catalog.sourceLatencyNodes }
         return existing == catalogFilter ? catalog.visibleNodes : []
-    }
-
-    private var availableCategories: [NodeCategory] {
-        [.all] + NodeCategory.allCases.filter {
-            $0 != .all && (catalog.categoryCounts[$0] ?? 0) > 0
-        }
-    }
-
-    private func categoryOf(_ node: HarborProxyNode) -> NodeCategory {
-        catalog.categoryByID[node.id] ?? .custom
     }
 
     private var displayedProbeResults: [String: HarborProxyProbeResult] {
@@ -241,7 +220,7 @@ struct HarborProxyWorkspaceView: View {
             }
             guard !Task.isCancelled else { return }
             refreshScheduler.needsRefresh = false
-            let input = CatalogInput(nodes: proxy.nodes, results: displayedProbeResults, downloads: proxy.downloadResults,
+            let input = CatalogInput(nodes: proxy.nodes, results: displayedProbeResults,
                                      subscriptions: proxy.subscriptions, evidence: proxy.nodeNetworkEvidence,
                                      vpnGateSupportsUDP: proxy.vpnGateRouteSupportsUDP,
                                      serverLocations: proxy.nodeServerLocations, exits: proxy.nodeExitLocations,
@@ -253,16 +232,10 @@ struct HarborProxyWorkspaceView: View {
             guard !Task.isCancelled, let result else { return }
             catalog = result
             if region != "全部", !result.regions.contains(region) { region = "全部" }
-            if category != .all, result.categoryCounts[category] == nil { category = .all }
-            if protocolFilter != "全部", !result.protocols.contains(protocolFilter) { protocolFilter = "全部" }
         }
     }
 
     private func rebuildCatalog() { scheduleCatalogRefresh(debounce: false) }
-
-    nonisolated private static func protocolTitle(_ node: HarborProxyNode) -> String {
-        node.protocolName == "openvpn" ? "OpenVPN \(node.network.uppercased())" : node.protocolName.uppercased()
-    }
 
     nonisolated private static func makeCatalog(_ input: CatalogInput) -> CatalogPresentation? {
         let (nodes, results, favorites, scope) = (input.nodes, input.results, input.favorites, input.scope)
@@ -275,13 +248,13 @@ struct HarborProxyWorkspaceView: View {
         snapshot.filter = filter
         snapshot.vpnGateRouteID = scope.vpnGateDisplayRouteID
         let now = Date.now
-        var vpnGateCategories: [String: NodeCategory] = [:]
+        var vpnGateCandidateIDs: Set<String> = []
         let displayNodes = nodes.filter { node in
             guard (sources[node.subscriptionID] ?? nil) == .vpnGate ||
                     (node.protocolName == "openvpn" && node.security.hasPrefix("vpngate-")) else { return true }
-            guard let kind = HarborVPNGateProbePolicy.candidateKind(
-                for: node, evidence: input.evidence[node.host], now: now) else { return false }
-            vpnGateCategories[node.id] = kind == .residential ? .homeBroadband : .volunteer
+            guard HarborVPNGateProbePolicy.candidateKind(
+                for: node, evidence: input.evidence[node.host], now: now) != nil else { return false }
+            vpnGateCandidateIDs.insert(node.id)
             return true
         }
         let usable = Set(displayNodes.compactMap { node in
@@ -328,40 +301,32 @@ struct HarborProxyWorkspaceView: View {
         }
         snapshot.sourceNodes = visibleSource
         snapshot.sourceAddressCount = addressCount(visibleSource)
-        var categoryAddresses: [NodeCategory: Set<ServerAddress>] = [:]
+        snapshot.vpnGateCandidateIDs = vpnGateCandidateIDs
+        snapshot.residentialFeedIDs = Set(visibleSource.lazy.filter {
+            (sources[$0.subscriptionID] ?? nil) == .residential && !vpnGateCandidateIDs.contains($0.id)
+        }.map(\.id))
         var unavailable = Set<String>()
         var failedAddresses = Set<ServerAddress>()
         var otherAddresses = Set<ServerAddress>()
         var availableNodes: [HarborProxyNode] = []
         for node in visibleSource {
-            let kind = vpnGateCategories[node.id] ?? ((sources[node.subscriptionID] ?? nil) == nil ? .custom : .residential)
-            snapshot.categoryByID[node.id] = kind
             let address = ServerAddress(node)
-            categoryAddresses[kind, default: []].insert(address)
             if results[node.id].map({ $0.isConfirmedUnavailable && scope.accepts($0, for: node) }) == true {
                 unavailable.insert(node.id)
                 failedAddresses.insert(address)
-                if !filter.showUnavailable, vpnGateCategories[node.id] == nil { continue }
+                if !filter.showUnavailable, !vpnGateCandidateIDs.contains(node.id) { continue }
             } else {
                 otherAddresses.insert(address)
             }
             availableNodes.append(node)
         }
         snapshot.unavailableCount = failedAddresses.subtracting(otherAddresses).count
-        snapshot.categoryCounts = categoryAddresses.mapValues(\.count)
-        snapshot.protocols = ["全部"] +
-            Array(Set(availableNodes.map(protocolTitle))).sorted()
-        let categoryIndex = snapshot.categoryByID
-        let categoryNodes = availableNodes.filter {
-            filter.category == .all || categoryIndex[$0.id] == filter.category
-        }
-        snapshot.categoryAddressCount = addressCount(categoryNodes)
-
+        snapshot.availableAddressCount = addressCount(availableNodes)
         // Resolve displayed region once per node. Keep the same verified-exit
         // preference as HarborProxyManager.exitLocation(for:).
         var nodeRegions: [String: String] = [:]
         var regionAddresses: [String: Set<ServerAddress>] = [:]
-        for node in categoryNodes {
+        for node in availableNodes {
             guard !Task.isCancelled else { return nil }
             let server = input.serverLocations[node.host.lowercased()]
             let exit = scope.verifiedExit(input.exits[node.id], for: node, resolvedIP: server?.ip)
@@ -374,7 +339,7 @@ struct HarborProxyWorkspaceView: View {
                 location = exit?.displayRegion
                     ?? HarborVPNGate.publisherLocation(for: node)?.displayRegion
                     ?? HarborProxyAutomaticName.unresolvedRegion
-            } else if snapshot.categoryByID[node.id] == .residential {
+            } else if snapshot.residentialFeedIDs.contains(node.id) {
                 location = exit?.displayRegion ?? HarborProxyAutomaticName.unresolvedRegion
             } else {
                 location = (exit ?? server)?.displayRegion ?? HarborProxyAutomaticName.unresolvedRegion
@@ -389,34 +354,13 @@ struct HarborProxyWorkspaceView: View {
             + names.subtracting(Set(priority)).sorted()
 
         let vpnGateDelays = Dictionary(uniqueKeysWithValues: visibleSource.compactMap { node -> (String, Int)? in
-            guard vpnGateCategories[node.id] != nil,
+            guard vpnGateCandidateIDs.contains(node.id),
                   let delay = HarborVPNGateProbePolicy.lastMeasuredLatency(results[node.id], on: scope.vpnGateDisplayRouteID)
             else { return nil }
             return (node.id, delay)
         })
-        let candidates = categoryNodes.filter { node in
+        let candidates = availableNodes.filter { node in
             if filter.region != "全部" && nodeRegions[node.id] != filter.region { return false }
-            if filter.protocolFilter != "全部" && protocolTitle(node) != filter.protocolFilter { return false }
-            if filter.latencyFilter == "未测速" {
-                guard results[node.id]?.realTested != true else { return false }
-            } else if filter.latencyFilter == "待复测" {
-                guard results[node.id]?.realTested == true, !usable.contains(node.id),
-                      !unavailable.contains(node.id) else { return false }
-            } else if filter.latencyFilter == "不可用" {
-                guard unavailable.contains(node.id) else { return false }
-            } else if filter.latencyFilter != "全部" {
-                let delay = vpnGateCategories[node.id] == nil
-                    ? (usable.contains(node.id) ? results[node.id]?.milliseconds : nil)
-                    : vpnGateDelays[node.id]
-                guard let delay else { return false }
-                if filter.latencyFilter == "快速" &&
-                    delay >= HarborProxyLatencyPolicy.goodUpperBoundMilliseconds { return false }
-                if filter.latencyFilter == "一般" &&
-                    (delay < HarborProxyLatencyPolicy.goodUpperBoundMilliseconds ||
-                     delay >= HarborProxyLatencyPolicy.warningUpperBoundMilliseconds) { return false }
-                if filter.latencyFilter == "较慢" &&
-                    delay < HarborProxyLatencyPolicy.warningUpperBoundMilliseconds { return false }
-            }
             return query.isEmpty ||
                 node.displayName.localizedCaseInsensitiveContains(query) ||
                 node.name.localizedCaseInsensitiveContains(query) ||
@@ -426,7 +370,7 @@ struct HarborProxyWorkspaceView: View {
         }
         snapshot.filteredNodes = candidates
         let rankedResults = results.filter {
-            if vpnGateCategories[$0.key] != nil { return vpnGateDelays[$0.key] != nil }
+            if vpnGateCandidateIDs.contains($0.key) { return vpnGateDelays[$0.key] != nil }
             return usable.contains($0.key) || ($0.value.isConfirmedUnavailable && unavailable.contains($0.key))
         }
         let preferredIDs = [input.switchingNodeID, scope.activeID].compactMap { $0 }
@@ -445,30 +389,7 @@ struct HarborProxyWorkspaceView: View {
         let representatives = rankedAddresses(candidates)
         snapshot.sourceLatencyNodes = candidates.count == visibleSource.count
             ? representatives : rankedAddresses(visibleSource)
-        let ordered: [HarborProxyNode]
-        switch filter.sortOrder {
-        case .latency: ordered = representatives
-        case .download:
-            let keyed = representatives.map { node in
-                let result = input.downloads[node.id].flatMap { scope.accepts($0, for: node) ? $0 : nil }
-                return (node, result?.mebibytesPerSecond ?? -1)
-            }
-            ordered = keyed.sorted { $0.1 > $1.1 }.map(\.0)
-        case .lastSuccess:
-            let keyed = representatives.map { node in
-                let result = results[node.id].flatMap { scope.accepts($0, for: node) ? $0 : nil }
-                let date = result?.lastSuccessfulAt ?? (result?.succeeded == true ? result?.effectiveRealCheckedAt : nil)
-                return (node, date ?? .distantPast)
-            }
-            ordered = keyed.sorted { $0.1 > $1.1 }.map(\.0)
-        case .name: ordered = representatives.sorted {
-            $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending
-        }
-        case .region: ordered = representatives.sorted {
-            (nodeRegions[$0.id] ?? "").localizedStandardCompare(nodeRegions[$1.id] ?? "") == .orderedAscending
-        }
-        }
-        snapshot.visibleNodes = ordered
+        snapshot.visibleNodes = representatives
         return snapshot
     }
 
@@ -508,7 +429,6 @@ struct HarborProxyWorkspaceView: View {
         .onReceive(proxy.$activeNodeID) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$switchingNodeID) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$automaticMemberID) { _ in scheduleCatalogRefresh() }
-        .onReceive(proxy.$downloadResults) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$vpnGateConnectionPreference) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$ordinaryProbeTarget) { _ in scheduleCatalogRefresh() }
         .onReceive(proxy.$healthy) { _ in scheduleCatalogRefresh() }
@@ -531,10 +451,6 @@ struct HarborProxyWorkspaceView: View {
         }
         .onChange(of: favorites) { _, _ in rebuildCatalog() }
         .onChange(of: showUnavailable) { _, _ in rebuildCatalog() }
-        .onChange(of: sortOrder) { _, _ in
-            page = 1
-            rebuildCatalog()
-        }
         .onChange(of: proxy.subscriptions.map(\.id)) { _, ids in
             if case .subscription(let id) = sourceSelection, !ids.contains(id) {
                 sourceSelection = nil
@@ -546,22 +462,7 @@ struct HarborProxyWorkspaceView: View {
             // updates are coalesced in the background.
             rebuildCatalog()
         }
-        .onChange(of: category) { _, _ in
-            page = 1
-            rebuildCatalog()
-        }
-        .onChange(of: availableCategories) { _, choices in
-            if !choices.contains(category) { category = .all }
-        }
         .onChange(of: region) { _, _ in
-            page = 1
-            rebuildCatalog()
-        }
-        .onChange(of: protocolFilter) { _, _ in
-            page = 1
-            rebuildCatalog()
-        }
-        .onChange(of: latencyFilter) { _, _ in
             page = 1
             rebuildCatalog()
         }
@@ -659,18 +560,19 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private func workspaceLayout(size: CGSize) -> some View {
-        let outerInset: CGFloat = size.width < 850 ? 16 : 22
+        let outerInset: CGFloat = size.width < 850 ? 16 : 21
         let contentWidth = max(0, size.width - outerInset * 2)
-        let sidebarWidth = min(300, max(220, contentWidth * 0.22))
-        let tableWidth = max(0, contentWidth - sidebarWidth - 11)
+        let sidebarWidth = min(300, max(155, contentWidth * 0.235))
+        let tableWidth = max(0, contentWidth - sidebarWidth - 10)
         let compact = HarborProxyTableSizing.usesCompactRows(workspaceWidth: Double(tableWidth))
-        return VStack(alignment: .leading, spacing: 9) {
-            header.frame(width: contentWidth, height: 42)
-            currentNode.frame(width: contentWidth, height: 68)
+        return VStack(alignment: .leading, spacing: 11) {
+            header.frame(width: contentWidth, height: 43)
+            currentNode.frame(width: contentWidth, height: 66)
             configurationNotice
-            HStack(alignment: .top, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
                 subscriptionSidebar.frame(width: sidebarWidth)
-                nodeTable(compact: compact, showRegion: tableWidth >= 600, compactActions: tableWidth < 630)
+                nodeTable(compact: compact, showRegion: tableWidth >= 600, compactActions: tableWidth < 630,
+                          gridColumns: tableWidth >= 545 ? 2 : 1)
                     .frame(width: tableWidth)
                     .frame(maxHeight: .infinity)
             }
@@ -679,10 +581,9 @@ struct HarborProxyWorkspaceView: View {
             .layoutPriority(1)
             .disabled(!proxy.configurationLoaded)
         }
-        .frame(width: contentWidth, height: max(0, size.height - 13), alignment: .topLeading)
+        .frame(width: contentWidth, height: max(0, size.height - 28), alignment: .topLeading)
         .padding(.horizontal, outerInset)
-        .padding(.top, 3)
-        .padding(.bottom, 10)
+        .padding(.vertical, 14)
     }
 
     @ViewBuilder private var configurationNotice: some View {
@@ -732,15 +633,15 @@ struct HarborProxyWorkspaceView: View {
         HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("网络代理")
-                    .font(.system(size: 20, weight: .bold, design: .rounded))
+                    .font(.system(size: 23, weight: .bold))
                     .tracking(-0.5)
+                    .accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: 8)
             HStack(spacing: 9) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                 TextField("搜索节点名称、地区或备注", text: $keyword)
-                    .focused($nodeSearchFocused)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
                     .accessibilityLabel("搜索节点")
@@ -756,10 +657,8 @@ struct HarborProxyWorkspaceView: View {
             }
             .font(.system(size: 12))
             .padding(.horizontal, 12)
-            .frame(width: 220, height: 32)
-            .background(Color.primary.opacity(0.025),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(HarborColors.cardBorder))
+            .frame(width: 226, height: 35)
+            .harborGlassSurface(radius: 11, tint: palette.tint, raised: false)
         }
     }
 
@@ -859,7 +758,7 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private var currentNode: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 10) {
             Image(systemName: proxy.running ? "network" : "network.slash")
                 .font(.system(size: 18, weight: .medium))
                 .foregroundStyle(proxyStateColor)
@@ -869,18 +768,12 @@ struct HarborProxyWorkspaceView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Text(proxyNodeTitle)
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let latencyText = proxyLatencyText {
-                        Text(latencyText)
-                            .font(.system(size: 10, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(proxyLatencyColor)
-                            .padding(.horizontal, 8)
-                            .frame(height: 21)
-                            .background(proxyLatencyColor.opacity(0.09), in: Capsule())
+                        HarborCapsuleTag(title: latencyText, color: proxyLatencyColor)
                     }
                 }
                 HStack(spacing: 6) {
@@ -893,7 +786,6 @@ struct HarborProxyWorkspaceView: View {
                 }
             }
             Spacer(minLength: 12)
-            if proxy.canSelectAutomatic { automaticDropdown }
             if (!proxy.running || proxy.mihomoWaitingForNode) && !proxy.requiresRecovery &&
                proxy.connectionPhase != .preparing &&
                visibleSwitchingNodeID == nil && proxy.configurationLoaded {
@@ -922,27 +814,11 @@ struct HarborProxyWorkspaceView: View {
                 }
                 .buttonStyle(HarborActionButtonStyle(tint: HarborColors.red, prominence: .secondary))
                 .help("取消正在进行的切换，恢复 Harbor 接管前的系统代理设置，并停止 Harbor 的连接")
-            } else {
-                Button {
-                    if proxy.subscriptions.isEmpty && catalog.localNodeCount == 0 {
-                        editor = .subscription
-                    } else {
-                        resetFilters()
-                        nodeSearchFocused = true
-                    }
-                } label: {
-                    Label("配置代理", systemImage: "arrow.right.circle")
-                }
-                .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-                .disabled(!proxy.configurationLoaded)
-                .help("前往下方节点列表，点击节点行建立连接")
             }
         }
-        .padding(.horizontal, 18)
-        .frame(height: 60)
-        .background(HarborColors.cardBackground,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(HarborColors.cardBorder))
+        .padding(.horizontal, 14)
+        .frame(height: 66)
+        .harborGlassSurface(radius: 15)
     }
 
     private var subscriptionSidebar: some View {
@@ -1006,17 +882,17 @@ struct HarborProxyWorkspaceView: View {
                 .accessibilityLabel("编辑当前订阅")
                 Button {
                     if let groupID {
-                        refreshList(groupID, title: "正在更新订阅")
+                        refreshList(groupID, title: isVPNGateSource ? "正在获取 VPN Gate 名单" : "正在更新订阅")
                     }
                 } label: {
-                    subscriptionActionLabel("更新", icon: "arrow.clockwise", tint: HarborColors.blue)
+                    subscriptionActionLabel(isVPNGateSource ? "重新筛选" : "更新",
+                                            icon: "arrow.clockwise", tint: HarborColors.blue)
                 }
-                .disabled(groupID == nil || subscriptionWork != nil || !proxy.canRefreshSubscription || (isVPNGateSource && proxy.latencyTesting))
+                .disabled(groupID == nil || subscriptionWork != nil || !proxy.canRefreshSubscription ||
+                          (isVPNGateSource && (proxy.latencyTesting || !vpnGatePathAvailable)))
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue, cornerRadius: 8))
-                .help(groupID == nil ? "请先选择需要更新的订阅"
-                      : (!proxy.canRefreshSubscription
-                         ? "请等待当前代理操作完成" : "更新选中订阅的节点"))
-                .accessibilityLabel("刷新当前订阅")
+                .help(subscriptionRefreshHelp)
+                .accessibilityLabel(isVPNGateSource ? "重新筛选 VPN Gate" : "刷新当前订阅")
                 Button {
                     if let groupID { requestSubscriptionDeletion(groupID) }
                 } label: {
@@ -1057,9 +933,7 @@ struct HarborProxyWorkspaceView: View {
 
         }
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .background(HarborColors.cardBackground,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(HarborColors.cardBorder))
+        .harborGlassSurface(radius: 15)
     }
 
     private func subscriptionActionLabel(_ title: String, icon: String, tint: Color) -> some View {
@@ -1068,8 +942,7 @@ struct HarborProxyWorkspaceView: View {
             .foregroundStyle(tint)
             .frame(maxWidth: .infinity)
             .frame(height: 32)
-            .background(tint.opacity(0.035), in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(tint.opacity(0.17)))
+            .harborGlassSurface(radius: 9, tint: tint.opacity(0.055), fallback: tint.opacity(0.035), raised: false)
     }
 
     private func groupButton(_ name: String, icon: String, count: Int,
@@ -1083,14 +956,8 @@ struct HarborProxyWorkspaceView: View {
                     .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Text("\(count)")
-                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(selected ? HarborColors.blue : Color.secondary)
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 19)
-                    .background(selected ? HarborColors.blue.opacity(0.09) : Color.primary.opacity(0.035),
-                                in: Capsule())
+                HarborCapsuleTag(title: count.formatted(), color: selected ? HarborColors.blue : .secondary,
+                                fill: selected ? HarborColors.blue.opacity(0.09) : Color.primary.opacity(0.035))
             }
             .foregroundStyle(selected ? HarborColors.blue : Color.primary.opacity(0.83))
             .padding(.horizontal, 11)
@@ -1175,7 +1042,7 @@ struct HarborProxyWorkspaceView: View {
                       "；上次更新：" + $0.formatted(date: .abbreviated, time: .shortened)
                   } ?? ""))
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 61)
+            .frame(maxWidth: .infinity, minHeight: 57)
             .contentShape(RoundedRectangle(cornerRadius: 9))
             .modifier(HarborStableHoverBackground(
                 baseColor: selected ? HarborColors.blue.opacity(0.085) : .clear,
@@ -1202,116 +1069,28 @@ struct HarborProxyWorkspaceView: View {
         }
     }
 
-    private var categoryBar: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 5) {
-                ForEach(availableCategories, id: \.self) { choice in
-                    let count = choice == .all ? catalog.sourceAddressCount
-                        : catalog.categoryCounts[choice, default: 0]
-                    Button {
-                        category = choice
-                    } label: {
-                        Text("\(choice.rawValue) \(count)")
-                            .font(.system(size: 10.5, weight: category == choice ? .semibold : .medium))
-                            .foregroundStyle(category == choice ? HarborColors.blue : Color.secondary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
-                            .background(category == choice ? HarborColors.blue.opacity(0.10) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 7))
-                    }
-                    .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue,
-                                                                    cornerRadius: 7))
-                    .accessibilityAddTraits(category == choice ? .isSelected : [])
-                    .help(choice == .homeBroadband ? "入口网络已识别为家宽"
-                          : choice == .residential
-                          ? "上游住宅标签或公开网络数据标记的家宽入口候选；并非纯净出口保证，真实测速通过后才算可用"
-                          : (choice == .volunteer
-                             ? "VPN Gate 志愿节点，未确认家宽入口，不冒充纯净住宅 IP"
-                             : "按来源与已知特征分类，不代表对出口网络的担保"))
-                }
-            }
-            .padding(.horizontal, 10)
-        }
-        .scrollIndicators(.never)
-        .frame(height: 34)
-    }
-
     private func regionBar(compactActions: Bool) -> some View {
         VStack(spacing: 0) {
             regionFilters.frame(height: 38)
-            if compactActions && isVPNGateSource {
-                HStack(spacing: 6) {
-                    vpnGateActions
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 4)
-            }
-            measurementFilters
             regionActions(compact: compactActions)
         }
-        .padding(.bottom, 5)
-    }
-
-    private var measurementFilters: some View {
-        let states = ["全部", "快速", "一般", "较慢"] + (isVPNGateSource ? [] : ["未测速", "待复测", "不可用"])
-        return HStack(spacing: 8) {
-            HarborProxyDropdown(title: protocolFilter == "全部" ? "协议" : protocolFilter,
-                choices: protocols.map { .init(id: $0, title: $0) },
-                selection: protocolFilter) { protocolFilter = $0 }
-            HarborProxyDropdown(title: latencyFilter == "全部" ? "测速状态" : latencyFilter,
-                choices: states.map {
-                    .init(id: $0, title: $0)
-                }, selection: latencyFilter) { latencyFilter = $0 }
-            if !isVPNGateSource {
-                HarborProxyDropdown(title: sortOrder.rawValue,
-                    choices: NodeSort.allCases.map { .init(id: $0.rawValue, title: $0.rawValue) },
-                    selection: sortOrder.rawValue) { if let value = NodeSort(rawValue: $0) { sortOrder = value } }
-                    .accessibilityLabel("节点排序")
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10)
-        .padding(.bottom, 5)
+        .padding(.top, 5)
+        .padding(.bottom, 7)
     }
 
     private var regionFilters: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 2) {
-                ForEach(regions, id: \.self) { name in
-                    let selected = region == name
-                    let count = name == "全部"
-                        ? catalog.categoryAddressCount
-                        : catalog.regionCounts[name, default: 0]
-                    Button { region = name } label: {
-                        HStack(spacing: 5) {
-                            if name != "全部" {
-                                Text(regionEmoji(name)).font(.system(size: 12))
-                            }
-                            Text(name)
-                            Text("\(count)")
-                                .font(.system(size: 9, weight: .medium, design: .rounded))
-                                .padding(.horizontal, 5)
-                                .frame(height: 17)
-                                .background(selected ? HarborColors.blue.opacity(0.10)
-                                                   : Color.primary.opacity(0.035), in: Capsule())
-                        }
-                        .font(.system(size: 10.5, weight: selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? HarborColors.blue : Color.secondary)
-                        .padding(.horizontal, 7)
-                        .frame(height: 38)
-                        .overlay(alignment: .bottom) {
-                            if selected {
-                                Capsule().fill(HarborColors.blue).frame(height: 2)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(HarborInteractivePlainButtonStyle(
-                        tint: HarborColors.blue, cornerRadius: 6))
-                }
+            HarborLiquidSelection(values: regions, selection: region, spacing: 2, inset: 2, radius: 99,
+                                  showsTrack: false, onSelect: { region = $0 }) { name, selected in
+                let count = name == "全部"
+                    ? catalog.availableAddressCount
+                    : catalog.regionCounts[name, default: 0]
+                HarborCapsuleLabel(title: name, leading: name == "全部" ? nil : .flag(regionEmoji(name)),
+                                   trailing: .count(count), emphasized: selected)
+                .foregroundStyle(selected ? HarborColors.blue : Color.secondary)
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .background(HarborHorizontalWheelBridge())
         }
         .scrollIndicators(.never)
@@ -1323,32 +1102,31 @@ struct HarborProxyWorkspaceView: View {
         proxy.vpnGateConnectionPreference == .direct || proxy.vpnGateCurrentNodeName != nil
     }
 
-    private var vpnGateActions: some View {
+    private var subscriptionRefreshHelp: String {
+        if groupID == nil { return "请先选择需要更新的订阅" }
+        if !proxy.canRefreshSubscription { return "请等待当前代理操作完成" }
+        if isVPNGateSource {
+            return vpnGatePathAvailable
+                ? "按官方总分筛选最多 \(HarborVPNGateProbePolicy.candidateLimit) 个候选"
+                : "先连接普通节点，或选择直连"
+        }
+        return "更新选中订阅的节点"
+    }
+
+    private var vpnGateRouteDropdown: some View {
         let preference = proxy.vpnGateConnectionPreference
         let currentName = proxy.vpnGateCurrentNodeName
-        return HStack(spacing: 6) {
-            Button {
-                if let groupID { refreshList(groupID, title: "正在获取 VPN Gate 名单") }
-            } label: {
-                Label("重新筛选", systemImage: "arrow.clockwise.circle")
-            }
-            .buttonStyle(HarborActionButtonStyle(tint: HarborColors.blue, prominence: .secondary))
-            .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || !vpnGatePathAvailable)
-            .help(vpnGatePathAvailable
-                  ? "按官方总分筛选最多 \(HarborVPNGateProbePolicy.candidateLimit) 个志愿或家宽候选"
-                  : "先连接普通节点，或选择直连")
-            HarborProxyDropdown<HarborVPNGateConnectionPreference>(
-                title: preference == .direct ? "直连" : "当前节点", icon: "arrow.triangle.branch",
-                accessibilityTitle: "VPN Gate 路线，\(preference == .direct ? "直连" : "当前节点")",
-                choices: [
-                    .init(id: .direct, title: "直连", icon: "network", detail: "使用本机网络"),
-                    .init(id: .currentNode, title: "当前节点", icon: "arrow.triangle.branch",
-                          detail: currentName ?? "连接普通代理节点后可用")
-                ], selection: preference, onSelect: proxy.setVPNGateConnectionPreference
-            )
-            .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || proxy.exitGeoUpdating)
-            .help("VPN Gate 筛选、测速和连接使用的路线")
-        }
+        return HarborProxyDropdown<HarborVPNGateConnectionPreference>(
+            title: preference == .direct ? "直连" : "当前节点", icon: "arrow.triangle.branch",
+            accessibilityTitle: "VPN Gate 路线，\(preference == .direct ? "直连" : "当前节点")",
+            choices: [
+                .init(id: .direct, title: "直连", icon: "network", detail: "使用本机网络"),
+                .init(id: .currentNode, title: "当前节点", icon: "arrow.triangle.branch",
+                      detail: currentName ?? "连接普通代理节点后可用")
+            ], selection: preference, onSelect: proxy.setVPNGateConnectionPreference
+        )
+        .disabled(subscriptionWork != nil || !proxy.canRefreshSubscription || proxy.latencyTesting || proxy.exitGeoUpdating)
+        .help("VPN Gate 筛选、测速和连接使用的路线")
         .fixedSize()
     }
 
@@ -1363,8 +1141,9 @@ struct HarborProxyWorkspaceView: View {
         let canTest = hasTestableNode && subscriptionWork == nil && !proxy.busy &&
             (!isVPNGateSource || (vpnGatePathAvailable && proxy.refreshingSubscriptionID == nil))
         return HStack(spacing: 6) {
-            if !compact && isVPNGateSource { vpnGateActions }
-            if !isVPNGateSource {
+            if isVPNGateSource {
+                vpnGateRouteDropdown
+            } else {
                 HarborProxyDropdown(
                     title: compact ? batchScope.rawValue : "\(batchScope.rawValue) \(targetAddressCount)", icon: "scope",
                     accessibilityTitle: "操作范围，\(batchScope.rawValue)",
@@ -1589,7 +1368,7 @@ struct HarborProxyWorkspaceView: View {
 
     /// Only node content scrolls. Controls and pagination stay in view at any
     /// supported window height; there is no outer page scrolling.
-    private func nodeTable(compact: Bool, showRegion: Bool, compactActions: Bool) -> some View {
+    private func nodeTable(compact: Bool, showRegion: Bool, compactActions: Bool, gridColumns: Int) -> some View {
         // Snapshot filtering and latency sorting once per render, not again
         // for each pagination label, row and empty-state check.
         let nodes = catalog.visibleNodes
@@ -1597,7 +1376,6 @@ struct HarborProxyWorkspaceView: View {
         let selectedPage = min(max(1, page), lastPage)
         let pageNodes = Array(nodes.dropFirst((selectedPage - 1) * pageSize).prefix(pageSize))
         return VStack(spacing: 0) {
-            if availableCategories.count > 2 { categoryBar }
             regionBar(compactActions: compactActions)
             Rectangle().fill(HarborColors.cardBorder).frame(height: 1)
 
@@ -1633,7 +1411,7 @@ struct HarborProxyWorkspaceView: View {
                                 .help("拖动调整节点名称列宽")
                         }
                         .frame(width: nodeNameColumnWidth, alignment: .leading)
-                        Text("类别 / 地址")
+                        Text("地址")
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -1683,10 +1461,10 @@ struct HarborProxyWorkspaceView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.top, 70)
                 } else if gridMode {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 276), spacing: 9)], spacing: 8) {
-                        ForEach(pageNodes) { node in gridCard(node).frame(height: 96) }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: gridColumns), spacing: 8) {
+                        ForEach(pageNodes) { node in gridCard(node).frame(height: 91) }
                     }
-                    .padding(9)
+                    .padding(8)
                 } else {
                     LazyVStack(spacing: 2) {
                         ForEach(pageNodes) { node in
@@ -1704,7 +1482,7 @@ struct HarborProxyWorkspaceView: View {
             .overlay {
                 if let title = listLoadingTitle {
                     ZStack {
-                        HarborColors.cardBackground.opacity(0.92)
+                        (glass ? palette.menu : HarborColors.cardBackground).opacity(0.95)
                         VStack(spacing: 12) {
                             ProgressView().controlSize(.regular).tint(HarborColors.blue)
                                 .accessibilityHidden(true)
@@ -1724,9 +1502,8 @@ struct HarborProxyWorkspaceView: View {
                         .foregroundStyle(notice.tint)
                         .padding(.horizontal, 13)
                         .padding(.vertical, 9)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+                        .harborGlassSurface(radius: 10, tint: palette.menu)
                         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(notice.tint.opacity(0.20)))
-                        .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                         .help(notice.detail.isEmpty ? notice.title : notice.detail)
                         .padding(12)
                 }
@@ -1737,8 +1514,7 @@ struct HarborProxyWorkspaceView: View {
                 .layoutPriority(2)
         }
         .frame(minHeight: 0, maxHeight: .infinity)
-        .background(HarborColors.cardBackground, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(HarborColors.cardBorder))
+        .harborGlassSurface(radius: 15)
     }
 
     private func row(_ node: HarborProxyNode, compact: Bool, showRegion: Bool) -> some View {
@@ -1781,7 +1557,7 @@ struct HarborProxyWorkspaceView: View {
                                 }
                             }
                             HStack(spacing: 5) {
-                                Text("\(categoryOf(node).rawValue) · \(node.host)")
+                                Text(node.host)
                                     .truncationMode(.middle)
                                     .lineLimit(1)
                                 if !showRegion { Text(regionFlag(node)) }
@@ -1806,7 +1582,7 @@ struct HarborProxyWorkspaceView: View {
                             }
                         }
                         .frame(width: nodeNameColumnWidth, alignment: .leading)
-                        Text("\(categoryOf(node).rawValue) · \(node.host)")
+                        Text(node.host)
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -1923,12 +1699,13 @@ struct HarborProxyWorkspaceView: View {
         let probe = isVPNGateCandidate(node) ? displayedProbeResults[node.id] : proxy.probeResults[node.id]
         let delay = probe?.milliseconds
         let previewed = previewNodeID == node.id
-        let cardBackground: Color = connected ? HarborColors.green.opacity(0.105)
+        let cardBackground: Color = connected ? (glass ? palette.greenFill : HarborColors.green.opacity(0.105))
             : ((active || connecting) ? HarborColors.orange.opacity(0.07)
-               : (previewed ? HarborColors.blue.opacity(0.055) : Color.primary.opacity(0.018)))
+               : (previewed ? (glass ? palette.selected : HarborColors.blue.opacity(0.055))
+                  : (glass ? palette.tint : Color.primary.opacity(0.018))))
         let cardStroke: Color = connected ? HarborColors.green.opacity(0.36)
             : ((active || connecting) ? HarborColors.orange.opacity(0.25)
-               : (previewed ? HarborColors.blue.opacity(0.28) : HarborColors.cardBorder))
+                : (previewed ? HarborColors.blue.opacity(0.54) : (glass ? palette.hairline : HarborColors.cardBorder)))
         return HStack(alignment: .center, spacing: 6) {
             Button {
                 previewNodeID = node.id
@@ -1952,12 +1729,8 @@ struct HarborProxyWorkspaceView: View {
                         }
                         Spacer(minLength: 3)
                         if connected {
-                            Text(proxy.mihomoSelectionReady ? "已选中" : "已连接")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(HarborColors.green)
-                                .padding(.horizontal, 6)
-                                .frame(height: 19)
-                                .background(HarborColors.green.opacity(0.11), in: Capsule())
+                            HarborCapsuleTag(title: proxy.mihomoSelectionReady ? "已选中" : "已连接",
+                                            color: HarborColors.green)
                         } else if connecting {
                             Text("切换中")
                                 .font(.system(size: 9.5, weight: .semibold))
@@ -1965,7 +1738,7 @@ struct HarborProxyWorkspaceView: View {
                         }
                     }
                     HStack(spacing: 0) {
-                        Text("\(categoryOf(node).rawValue) · \(node.host)")
+                        Text(node.host)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text(":\(node.port)")
@@ -2008,7 +1781,7 @@ struct HarborProxyWorkspaceView: View {
                 } label: {
                     Image(systemName: favorites.contains(node.id) ? "star.fill" : "star")
                         .foregroundStyle(favorites.contains(node.id) ? HarborColors.orange : Color.secondary)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 23)
                 }
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.orange))
                 Button {
@@ -2017,7 +1790,7 @@ struct HarborProxyWorkspaceView: View {
                     Image(systemName: proxy.latencyTestingIDs.contains(node.id)
                           ? "hourglass" : "speedometer")
                         .foregroundStyle(HarborColors.green)
-                        .frame(width: 27, height: 27)
+                        .frame(width: 27, height: 23)
                 }
                 .disabled(proxy.latencyTesting || proxy.busy || !proxy.supportsCore(for: node))
                 .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.green, cornerRadius: 7))
@@ -2026,18 +1799,17 @@ struct HarborProxyWorkspaceView: View {
             }
         }
         .padding(.trailing, 8)
-        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .contentShape(RoundedRectangle(cornerRadius: 13))
         .modifier(HarborStableHoverBackground(
             baseColor: cardBackground,
             highlightedColor: connected || active || connecting || previewed
-                ? cardBackground : HarborColors.blue.opacity(0.055),
-            cornerRadius: 10
+                ? cardBackground : (glass ? palette.selected.opacity(0.70) : HarborColors.blue.opacity(0.055)),
+            cornerRadius: 13, glassSurface: true
         ))
-        .overlay(RoundedRectangle(cornerRadius: 10)
-            .stroke(cardStroke))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(cardStroke).allowsHitTesting(false))
         .overlay(alignment: .leading) {
             if connected {
-                Capsule().fill(HarborColors.green).frame(width: 3, height: 30)
+                Capsule().fill(HarborColors.green).frame(width: 3, height: 30).allowsHitTesting(false)
             }
         }
         .contextMenu { nodeNameActions(node) }
@@ -2088,7 +1860,7 @@ struct HarborProxyWorkspaceView: View {
                         Text("\(value)")
                             .font(.system(size: 10, weight: value == currentPage ? .semibold : .medium))
                             .foregroundStyle(value == currentPage ? Color.white : Color.primary)
-                            .frame(width: 34, height: 32)
+                            .frame(width: 28, height: 28)
                             .background(value == currentPage ? HarborColors.blue : .clear,
                                         in: RoundedRectangle(cornerRadius: 7))
                             // Hit testing covers the whole cell, including the
@@ -2107,8 +1879,8 @@ struct HarborProxyWorkspaceView: View {
             ) { pageSize = $0 }
             .fixedSize()
         }
-        .frame(height: 52)
-        .padding(.horizontal, 15)
+        .frame(height: 45)
+        .padding(.horizontal, 9)
         .overlay(alignment: .top) {
             Rectangle().fill(HarborColors.cardBorder).frame(height: 1)
         }
@@ -2118,7 +1890,7 @@ struct HarborProxyWorkspaceView: View {
         Button { page = index } label: {
             Image(systemName: icon)
                 .font(.system(size: 10))
-                .frame(width: 34, height: 32)
+                .frame(width: 28, height: 28)
                 .contentShape(RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(HarborInteractivePlainButtonStyle(tint: HarborColors.blue))
@@ -2160,22 +1932,6 @@ struct HarborProxyWorkspaceView: View {
         proxy.favoriteNodesDidChange()
     }
 
-    private var automaticDropdown: some View {
-        var scopes: [HarborProxyAutomaticScope] = [.all, .favorites]
-        if let groupID, !isVPNGateSource {
-            scopes.append(.subscription(groupID))
-        } else if case .subscription = proxy.automaticScope {
-            scopes.append(proxy.automaticScope)
-        }
-        return HarborProxyDropdown(title: "自动选点", icon: "bolt", choices: scopes.map { scope in
-            .init(id: scope, title: proxy.automaticScopeTitle(for: scope), enabled: proxy.automaticScopeHasCandidates(scope))
-        }, selection: proxy.automaticSelected ? proxy.automaticScope : nil) { scope in
-            Task<Void, Never> { await proxy.activateAutomatic(scope: scope) }
-        }
-        .disabled(proxy.busy)
-        .fixedSize()
-    }
-
     private func protocolColor(_ name: String) -> Color {
         switch name.lowercased() {
         case "trojan": HarborColors.green
@@ -2195,8 +1951,7 @@ struct HarborProxyWorkspaceView: View {
     }
 
     private func isVPNGateCandidate(_ node: HarborProxyNode) -> Bool {
-        let kind = categoryOf(node)
-        return kind == .volunteer || kind == .homeBroadband
+        catalog.vpnGateCandidateIDs.contains(node.id)
     }
 
     private func vpnGateTestFailed(_ probe: HarborProxyProbeResult?) -> Bool {
@@ -2262,7 +2017,7 @@ struct HarborProxyWorkspaceView: View {
             return proxy.exitLocation(for: node)?.flag
                 ?? HarborVPNGate.publisherLocation(for: node)?.flag ?? "🌐"
         }
-        if categoryOf(node) == .residential {
+        if catalog.residentialFeedIDs.contains(node.id) {
             return proxy.exitLocation(for: node)?.flag ?? "🌐"
         }
         return proxy.serverLocation(for: node)?.flag ?? "🌐"
@@ -2270,10 +2025,7 @@ struct HarborProxyWorkspaceView: View {
 
     private func resetFilters() {
         page = 1
-        category = .all
         region = "全部"
-        protocolFilter = "全部"
-        latencyFilter = "全部"
         showUnavailable = true
     }
 
@@ -2281,7 +2033,7 @@ struct HarborProxyWorkspaceView: View {
         if let exit = proxy.exitLocation(for: node) { return exit.displayRegion }
         if let source = HarborVPNGate.publisherLocation(for: node) { return source.displayRegion + "·来源" }
         if proxy.exitGeoUnrecognizedIDs.contains(node.id) { return "未识别" }
-        if categoryOf(node) != .residential, let entrance = proxy.entranceLocation(for: node),
+        if !catalog.residentialFeedIDs.contains(node.id), let entrance = proxy.entranceLocation(for: node),
            entrance.verifiedCountryCode != nil {
             return entrance.displayRegion + "·入口"
         }
@@ -2606,15 +2358,21 @@ private struct HarborStableHoverBackground: ViewModifier {
     let baseColor: Color
     let highlightedColor: Color
     let cornerRadius: CGFloat
+    var glassSurface = false
 
     @State private var hovering = false
+    @Environment(\.harborGlassEnabled) private var glass
 
     func body(content: Content) -> some View {
         content
-            .background(
-                hovering ? highlightedColor : baseColor,
-                in: RoundedRectangle(cornerRadius: cornerRadius)
-            )
+            .background {
+                let fill = hovering ? highlightedColor : baseColor
+                if glass && glassSurface {
+                    HarborGlassSurface(radius: cornerRadius, tint: fill, raised: false)
+                } else {
+                    RoundedRectangle(cornerRadius: cornerRadius).fill(fill)
+                }
+            }
             .onHover { isInside in
                 if hovering != isInside { hovering = isInside }
             }

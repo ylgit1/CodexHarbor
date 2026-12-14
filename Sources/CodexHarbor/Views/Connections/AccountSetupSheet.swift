@@ -65,6 +65,7 @@ struct HarborAccountSetupSheet: View {
         }
         .padding(28)
         .frame(width: 560)
+        .harborSheetSurface()
         .interactiveDismissDisabled(
             model.isBusy || (model.isAwaitingAccountLogin && model.detectedAccountName == nil)
         )

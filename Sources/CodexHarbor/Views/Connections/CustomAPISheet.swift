@@ -11,6 +11,9 @@ struct HarborCustomAPISheet: View {
     @State private var apiBaseURL = CustomAPIProvider.openAI.defaultBaseURL
     @State private var modelName = ""
     @State private var revealsKey = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var palette: HarborGlassPalette { HarborGlassPalette(scheme: scheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -33,16 +36,11 @@ struct HarborCustomAPISheet: View {
                     }
                 }
 
-                Text("连接提供商")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                Picker("连接提供商", selection: $provider) {
-                    ForEach(CustomAPIProvider.allCases, id: \.self) { item in
-                        Text(item.title).tag(item)
-                    }
+                field("连接提供商") {
+                    HarborSegmentControl(options: CustomAPIProvider.allCases.map { ($0, $0.title) },
+                                         selection: $provider)
+                        .accessibilityLabel("连接提供商")
                 }
-                .pickerStyle(.segmented)
             }
 
             field("连接名称") {
@@ -71,8 +69,7 @@ struct HarborCustomAPISheet: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 44)
-                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12)))
+                .harborGlassSurface(radius: 11, tint: palette.tint, raised: false)
             }
 
             field("API 地址") {
@@ -91,12 +88,10 @@ struct HarborCustomAPISheet: View {
                             .lineLimit(1)
                     }
                     Spacer()
-                    Label("已识别", systemImage: "checkmark.circle.fill")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(HarborColors.green)
+                    HarborCapsuleTag(title: "已识别", leading: .symbol("checkmark.circle.fill"), color: palette.green)
                 }
                 .padding(10)
-                .background(identity.brand.tint.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                .harborGlassSurface(radius: 11, tint: palette.tint, raised: false)
             }
 
             field("模型") {
@@ -146,6 +141,7 @@ struct HarborCustomAPISheet: View {
         }
         .padding(26)
         .frame(width: 600)
+        .harborSheetSurface()
         .onExitCommand(perform: onClose)
     }
 
@@ -197,10 +193,7 @@ struct HarborCustomAPISheet: View {
             .padding(.horizontal, 8)
             .frame(height: 38)
             .frame(maxWidth: .infinity)
-            .background(
-                selected ? Color.accentColor.opacity(0.10) : Color(nsColor: .controlBackgroundColor),
-                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-            )
+            .harborGlassSurface(radius: 9, tint: selected ? palette.selected : palette.tint, raised: false)
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .stroke(selected ? Color.accentColor.opacity(0.50) : Color.primary.opacity(0.10), lineWidth: selected ? 1.5 : 1)
@@ -230,8 +223,7 @@ struct HarborCustomAPISheet: View {
             .font(monospaced ? .system(.body, design: .monospaced) : .body)
             .padding(.horizontal, 12)
             .frame(height: 44)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.12)))
+            .harborGlassSurface(radius: 11, tint: palette.tint, raised: false)
     }
 
     private var previewIdentity: ProviderIdentity? {

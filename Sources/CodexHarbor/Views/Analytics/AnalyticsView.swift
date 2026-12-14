@@ -26,7 +26,7 @@ struct HarborAnalyticsView: View {
     var body: some View {
         GeometryReader { available in
             ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 15) {
+                LazyVStack(alignment: .leading, spacing: 15) {
                     header
                     if model.activityEvents.count >= ConnectionActivityStore.maximumRetainedEvents {
                         Label("活动明细已达到本机保留上限（5,000 条）；更早记录可能已被截断，当前统计不代表完整历史。",
@@ -36,12 +36,12 @@ struct HarborAnalyticsView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     summaryCards
-                    trendCard(height: max(290, 290 + (available.size.height - 760) * 0.68))
+                    trendCard(height: min(322, max(170, (available.size.height + 38) * 0.40)))
                     performanceCard
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 26)
-            .padding(.top, 24)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 26)
+                .padding(.top, 24)
                 .padding(.bottom, 24)
             }
             .scrollIndicators(.automatic)
@@ -49,9 +49,10 @@ struct HarborAnalyticsView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Text("使用统计")
-                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .font(.system(size: 23, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
 
             Spacer()
 
@@ -59,14 +60,15 @@ struct HarborAnalyticsView: View {
                 options: HarborAnalyticsRange.allCases.map { ($0, $0.rawValue) },
                 selection: $range
             )
-            .frame(width: 200)
+            .frame(width: 157)
 
             HarborSegmentControl(
                 options: HarborAnalyticsMetric.allCases.map { ($0, $0.rawValue) },
                 selection: $metric
             )
-            .frame(width: 220)
+            .frame(width: 175)
         }
+        .frame(height: 43)
     }
 
     private var summaryCards: some View {
@@ -83,7 +85,7 @@ struct HarborAnalyticsView: View {
             .compactMap(\.durationMilliseconds)
         let averageDuration = durations.isEmpty ? nil : durations.reduce(0, +) / durations.count
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 9) {
             metricCard("请求数", value: requestCount.formatted(), icon: "paperplane.fill", color: HarborColors.blue)
             metricCard("Token", value: compactNumber(tokenCount), icon: "square.stack.3d.up.fill", color: HarborColors.purple)
             metricCard("平均任务耗时", value: durationText(averageDuration), icon: "clock.fill", color: HarborColors.orange)
@@ -96,7 +98,7 @@ struct HarborAnalyticsView: View {
                 color: HarborColors.green
             )
         }
-        .frame(height: 104)
+        .frame(height: 77)
     }
 
     private func trendCard(height: CGFloat) -> some View {
@@ -133,7 +135,7 @@ struct HarborAnalyticsView: View {
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 16)
-                .frame(height: 38)
+                .frame(height: 34)
                 .background(Color.primary.opacity(0.022))
 
                 Divider().opacity(0.4)
@@ -189,12 +191,12 @@ struct HarborAnalyticsView: View {
         }
         .font(.system(size: 11))
         .padding(.horizontal, 16)
-        .frame(height: 50)
+        .frame(height: 38)
     }
 
     private func metricCard(_ title: String, value: String, icon: String, color: Color) -> some View {
-        HarborCard(padding: 14) {
-            HStack(spacing: 11) {
+        HarborCard(padding: 11) {
+            HStack(spacing: 9) {
                 Image(systemName: icon)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(color)
@@ -206,7 +208,7 @@ struct HarborAnalyticsView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
                     Text(value)
-                        .font(.system(size: 21, weight: .bold, design: .rounded))
+                        .font(.system(size: 24, weight: .bold))
                         .monospacedDigit()
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -214,19 +216,9 @@ struct HarborAnalyticsView: View {
 
                 Spacer(minLength: 0)
             }
+            .frame(maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func legend(_ title: String, color: Color) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(color)
-                .frame(width: 7, height: 7)
-            Text(title)
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundStyle(.secondary)
-        }
     }
 
     private var startDate: Date {

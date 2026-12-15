@@ -18,12 +18,9 @@ struct HarborGlassWorkspace<Content: View>: View {
             VStack(spacing: 0) {
                 HarborGlassToolbar(current: page, onSelect: onSelect, onShowActivity: onShowActivity)
                     .frame(height: 44)
-                    .background(glass ? palette.panel : palette.solid)
-                    .overlay(alignment: .bottom) { Rectangle().fill(palette.rim).frame(height: 1) }
                 HStack(spacing: 0) {
                     HarborSidebarView(selection: page, onSelect: onSelect)
                         .frame(width: sidebarWidth)
-                        .overlay(alignment: .trailing) { Rectangle().fill(palette.rim).frame(width: 1) }
                     content
                         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                 }
@@ -42,7 +39,11 @@ struct HarborGlassWorkspace<Content: View>: View {
                             colors: [Color(harborRGB: 0x7ad7f5).opacity(palette.dark ? 0.16 : 0.42), .clear],
                             center: UnitPoint(x: 0.91, y: 1.06), startRadius: 0, endRadius: width * 0.48
                         )
+                        LinearGradient(colors: [palette.panel.opacity(0.78), .clear],
+                                       startPoint: .top, endPoint: UnitPoint(x: 0.5, y: 0.155))
                         if !palette.dark {
+                            RadialGradient(colors: [.white.opacity(0.4), .clear], center: UnitPoint(x: 0, y: 0.25),
+                                           startRadius: 0, endRadius: width * 0.35)
                             RadialGradient(colors: [.white.opacity(0.52), .clear], center: .center,
                                            startRadius: 0, endRadius: width * 0.56)
                         }
@@ -71,10 +72,6 @@ private struct HarborGlassToolbar: View {
         let palette = HarborGlassPalette(scheme: scheme)
         ZStack {
             HStack {
-                HStack(spacing: 8) {
-                    HarborBrandMark(size: 28)
-                    Text("Codex Harbor").font(.system(size: 15, weight: .bold))
-                }
                 Spacer(minLength: 0)
                 HarborToolbarIcon(icon: "bell", title: "查看活动记录", action: onShowActivity)
             }
@@ -101,23 +98,6 @@ private struct HarborGlassToolbar: View {
                     .accessibilityHidden(true)
             }
         }
-    }
-}
-
-struct HarborBrandMark: View {
-    var size: CGFloat
-
-    var body: some View {
-        Group {
-            if let image = HarborGlassArtwork.mark {
-                Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
-            } else {
-                Image(systemName: "shippingbox.fill").font(.system(size: size * 0.53))
-                    .foregroundStyle(HarborColors.blue)
-            }
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
     }
 }
 

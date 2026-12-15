@@ -17,6 +17,8 @@ struct HarborHomeDashboardView: View {
     let accountExpiryText: String?
     let onManageConnections: (CodexConnectionKind?) -> Void
     let onSelectProxy: () -> Void
+    let onAnalytics: () -> Void
+    let onLocalAccess: () -> Void
 
     @State private var showingQuickSwitcher = false
     @State private var quickSelection: HarborQuickConnectionTarget?
@@ -31,10 +33,16 @@ struct HarborHomeDashboardView: View {
             connected: connected,
             accountExpiryText: accountExpiryText,
             onSwitchCodex: {
+                if model.accountProfiles.isEmpty && model.profiles.isEmpty {
+                    onManageConnections(nil)
+                    return
+                }
                 quickSelection = activeQuickConnectionTarget
                 showingQuickSwitcher = true
             },
-            onSelectProxy: onSelectProxy
+            onSelectProxy: onSelectProxy,
+            onAnalytics: onAnalytics,
+            onLocalAccess: onLocalAccess
         )
         .popover(isPresented: $showingQuickSwitcher, arrowEdge: .top) {
             quickConnectionSwitcher

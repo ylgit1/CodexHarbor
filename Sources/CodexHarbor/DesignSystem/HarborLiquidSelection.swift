@@ -18,6 +18,7 @@ struct HarborLiquidSelection<Value: Hashable, Label: View>: View {
     var radius: CGFloat = 9
     var wideLens = false
     var showsTrack = true
+    var sectionTitle: ((Value) -> String?)? = nil
     var onSelect: (Value) -> Void
     @ViewBuilder var label: (Value, Bool) -> Label
 
@@ -49,6 +50,16 @@ struct HarborLiquidSelection<Value: Hashable, Label: View>: View {
             ForEach(values, id: \.self) { value in
                 let selected = selection == value
                 let lifted = lifts && highlighted == value
+                if let title = sectionTitle?(value) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(palette.muted)
+                        .padding(.leading, 12)
+                        .frame(height: 16)
+                        .padding(.bottom, 2)
+                        .padding(.top, value == values.first ? 0 : 20)
+                        .accessibilityAddTraits(.isHeader)
+                }
                 Button {
                     onSelect(value)
                 } label: {

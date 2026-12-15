@@ -1,27 +1,55 @@
+import Charts
 import SwiftUI
 
 struct HarborGlassWorkbenchSnapshot {
     struct Service {
         let name: String
         let detail: String
-        let status: String
-        let ready: Bool
+        let action: String
+        let warning: Bool
     }
 
-    let proxyName: String
-    let proxyDetail: String
-    let proxyStatus: String
-    let proxyReady: Bool
-    let proxyLatency: Int?
-    let kernel: String
-    let routing: String
-    let subscriptionCount: Int
-    let candidateCount: Int
-    let codex: Service
+    struct Node: Identifiable {
+        let id: String
+        let name: String
+        let flag: String
+        let kind: String
+        let latency: String
+        let latencyTime: String?
+        let selected: Bool
+        let pending: Bool
+    }
+
+    struct Change: Identifiable {
+        let id: UUID
+        let title: String
+        let detail: String
+        let time: String
+        let succeeded: Bool
+    }
+
+    struct Trend: Equatable {
+        let labels: [String]
+        let counts: [Int]
+        let tokens: String
+    }
+
+    let title: String
+    let connectionName: String
+    let kind: String
+    let status: String
+    let success: Bool?
+    let expiry: String?
+    let hasConnections: Bool
+    let today: Trend
+    let week: Trend
+    let proxy: Service
     let chatGPT: Service
-    let requests: String
-    let tokens: String
-    let activity: HarborLogEntry?
+    let checking: Bool
+    let canSwitch: Bool
+    let favorites: [Node]
+    let recent: [Node]
+    let changes: [Change]
 }
 
 struct HarborGlassWorkbenchContent: View {
@@ -30,267 +58,369 @@ struct HarborGlassWorkbenchContent: View {
     let onSwitchCodex: () -> Void
     let onCheckMCP: () -> Void
     let onRefresh: () -> Void
+    let onAnalytics: () -> Void
+    let onSelectNode: (String) -> Void
     var feedback: String? = nil
 
     @Environment(\.harborGlassEnabled) private var glass
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
+    @State private var showToday = false
+    @State private var showRecent: Bool?
 
-    private var palette: HarborGlassPalette { .init(scheme: scheme) }
+    private var p: HarborGlassPalette { .init(scheme: scheme) }
+    private var amber: Color { Color(harborRGB: p.dark ? 0xffbd7a : 0x9b4a07) }
+    private var recent: Bool { showRecent ?? snapshot.favorites.isEmpty }
+    private var trend: HarborGlassWorkbenchSnapshot.Trend { showToday ? snapshot.today : snapshot.week }
 
     var body: some View {
-        GeometryReader { viewport in
-            let contentWidth = max(0, min(viewport.size.width, 1050) - 56)
+        GeometryReader { view in
+            let compact = view.size.height < 632
+            let extra = max(0, min(160, view.size.height - 676))
+            let edge: CGFloat = view.size.width < 900 ? 20 : 32
+            let gap: CGFloat = compact ? 14 : 20 + extra * 0.04
+            let upper: CGFloat = compact ? 251 : 289 + extra * 0.4
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    header
-                    HStack(spacing: 13) {
-                        proxyOverview
-                            .frame(width: max(0, (contentWidth - 13) * 1.55 / 2.55))
-                        services.frame(maxWidth: .infinity)
+                VStack(alignment: .leading, spacing: gap) {
+                    heading
+                        .frame(height: compact ? 62 : 76 + extra * 0.13)
+                    HStack(spacing: 0) {
+                        activityGraph
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, compact ? 20 : 25)
+                            .padding(.vertical, compact ? 18 : 22)
+                        Rectangle().fill(p.hairline).frame(width: 1).padding(.vertical, 23)
+                        services
+                            .frame(width: max(278, min(402, (min(view.size.width, 1190) - 2 * edge) * 0.35)))
                     }
-                    overviewMetrics
-                    lastActivity
-                    if let feedback {
-                        Label(feedback, systemImage: "info.circle")
-                            .font(.system(size: 11))
-                            .foregroundStyle(palette.muted)
+                    .frame(height: upper)
+                    .background {
+                        ZStack {
+                            HarborGlassSurface(radius: 23, tint: p.panel)
+                            if glass, let artwork = HarborGlassArtwork.backdrop {
+                                GeometryReader { rect in
+                                    Image(nsImage: artwork).resizable().scaledToFill()
+                                        .frame(width: rect.size.width, height: rect.size.height, alignment: .trailing)
+                                        .clipped()
+                                        .opacity(0.28)
+                                        .mask(
+                                            LinearGradient(
+                                                colors: [.clear, .black], startPoint: .leading, endPoint: .trailing))
+                                }
+                            }
+                        }.clipShape(RoundedRectangle(cornerRadius: 23, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 23).strokeBorder(p.rim))
+                            .shadow(color: p.shadow.opacity(0.7), radius: 14, y: 7)
+                    }
+                    if snapshot.favorites.isEmpty && snapshot.recent.isEmpty {
+                        if !snapshot.changes.isEmpty { changes }
+                    } else {
+                        quickNodes(compact: compact)
                     }
                 }
-                .padding(.horizontal, 28)
-                .padding(.top, 18)
-                .padding(.bottom, 12)
-                .frame(maxWidth: 1050, alignment: .topLeading)
+                .padding(.bottom, 12).padding(.horizontal, edge).padding(.top, compact ? 14 : 24 + extra * 0.10)
+                .frame(maxWidth: 1190)
                 .frame(maxWidth: .infinity, alignment: .top)
             }
-            .scrollIndicators(.automatic)
+            .scrollBounceBehavior(.basedOnSize)
+        }
+        .overlay(alignment: .bottom) {
+            if let feedback {
+                Text(feedback).font(.system(size: 13, weight: .medium))
+                    .lineLimit(3).padding(.vertical, 10).padding(.horizontal, 18)
+                    .harborGlassSurface(radius: 16, tint: p.menu).padding(16).allowsHitTesting(false)
+            }
         }
     }
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("工作台")
-                .font(.system(size: 33, weight: .bold))
-                .tracking(-1.45)
-                .accessibilityAddTraits(.isHeader)
-            Text("当前连接与本地服务")
-                .font(.system(size: 13))
-                .foregroundStyle(palette.muted)
+    private var heading: some View {
+        HStack(spacing: 16) {
+            Image(systemName: "point.3.connected.trianglepath.dotted")
+                .font(.system(size: 27, weight: .medium)).foregroundStyle(p.accent)
+                .frame(width: 56, height: 56).harborGlassSurface(radius: 19, tint: p.panel)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Text(snapshot.title).font(.system(size: 28, weight: .bold))
+                        .lineLimit(1).minimumScaleFactor(0.8).help(snapshot.title)
+                        .accessibilityAddTraits(.isHeader)
+                    Text(snapshot.kind).font(.system(size: 12, weight: .medium)).foregroundStyle(p.muted)
+                        .padding(.horizontal, 9).padding(.vertical, 4).background(p.panel, in: Capsule())
+                        .fixedSize().help(snapshot.expiry ?? snapshot.kind)
+                }
+                HStack(spacing: 6) {
+                    Image(
+                        systemName: snapshot.success == nil
+                            ? "info.circle"
+                            : snapshot.success == true ? "checkmark.circle.fill" : "exclamationmark.circle.fill"
+                    )
+                    .foregroundStyle(snapshot.success == nil ? p.muted : snapshot.success == true ? p.green : amber)
+                    Text(snapshot.status).lineLimit(1).foregroundStyle(snapshot.success == false ? amber : p.muted)
+                    if snapshot.hasConnections && !snapshot.connectionName.isEmpty {
+                        Text("· " + snapshot.connectionName).lineLimit(1).foregroundStyle(p.muted)
+                            .help(snapshot.connectionName)
+                    }
+                }.font(.system(size: 13, weight: .medium))
+            }
+            Spacer(minLength: 4)
+            Button(action: onSwitchCodex) {
+                HarborCapsuleLabel(
+                    title: snapshot.hasConnections ? "切换连接" : "添加连接",
+                    leading: .symbol(snapshot.hasConnections ? "arrow.left.arrow.right" : "plus"),
+                    size: .navigation, emphasized: true
+                )
+                .padding(.horizontal, 6).foregroundStyle(.white)
+                .harborGlassSurface(radius: 99, tint: p.accent, fallback: p.accent)
+                .contentShape(Capsule())
+            }.buttonStyle(.plain).fixedSize()
         }
-        .frame(height: 63, alignment: .topLeading)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .contextMenu { Button("刷新状态", action: onRefresh) }
     }
 
-    private var proxyOverview: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 9) {
-                tile("globe.asia.australia", color: palette.accent, size: 35)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("网络代理").font(.system(size: 13, weight: .semibold))
-                    Text("\(snapshot.kernel) · \(snapshot.routing)模式")
-                        .font(.system(size: 11)).foregroundStyle(palette.muted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 3)
-                badge(snapshot.proxyStatus, ready: snapshot.proxyReady)
+    private var activityGraph: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("请求趋势").font(.system(size: 17, weight: .semibold))
+                Text("全部连接").font(.system(size: 12)).foregroundStyle(p.muted)
+                Spacer()
+                HarborLiquidSelection(
+                    values: [true, false], selection: showToday, spacing: 1, inset: 3,
+                    radius: 99, onSelect: { showToday = $0 }
+                ) { today, selected in
+                    Text(today ? "今天" : "近 7 天").font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? p.text : p.muted).frame(width: 61, height: 26)
+                }.fixedSize()
             }
-            HStack(alignment: .bottom, spacing: 10) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(snapshot.proxyName)
-                        .font(.system(size: 41, weight: .bold))
-                        .tracking(-1.55)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.52)
-                    Text(snapshot.proxyDetail)
-                        .font(.system(size: 12)).foregroundStyle(palette.muted)
-                        .lineLimit(1)
+            Button(action: onAnalytics) {
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text(trend.counts.reduce(0, +), format: .number)
+                        .font(.system(size: 35, weight: .bold, design: .rounded)).monospacedDigit()
+                    Text("次请求").font(.system(size: 13, weight: .medium)).foregroundStyle(p.muted)
+                    Text("·").foregroundStyle(p.muted).padding(.horizontal, 4)
+                    Text(trend.tokens).font(.system(size: 14, weight: .medium)).foregroundStyle(p.muted)
                 }
-                Spacer(minLength: 0)
-                if let latency = snapshot.proxyLatency {
-                    VStack(alignment: .trailing, spacing: 4) {
-                        (Text(latency, format: .number.grouping(.never))
-                            .font(.system(size: 28, weight: .bold, design: .monospaced)).tracking(-1.7)
-                         + Text(" ms").font(.system(size: 11, weight: .semibold)))
-                            .foregroundStyle(palette.green)
-                        Text("节点延迟").font(.system(size: 11)).foregroundStyle(palette.muted)
-                    }
-                    .padding(.vertical, 8).padding(.horizontal, 12)
-                    .harborGlassSurface(radius: 13, tint: palette.tint, raised: false)
-                }
-            }
-            Spacer(minLength: 0)
-            VStack(spacing: 10) {
-                Rectangle().fill(palette.hairline).frame(height: 1)
-                HStack(spacing: 8) {
-                    Text("\(snapshot.subscriptionCount) 个订阅节点")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(palette.muted)
-                    Spacer(minLength: 0)
-                    Button(action: onSelectProxy) {
-                        HarborCapsuleLabel(title: snapshot.proxyReady ? "切换节点" : "选择节点",
-                                           leading: .symbol("arrow.right"), size: .navigation, emphasized: true)
-                            .foregroundStyle(scheme == .dark ? palette.solid : .white)
-                            .harborGlassSurface(radius: 99, tint: palette.accent, fallback: palette.accent)
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(WorkbenchButtonStyle())
-                }
-            }
+                .lineLimit(1).minimumScaleFactor(0.8).contentShape(Rectangle())
+            }.buttonStyle(.plain).help("查看使用统计")
+            WorkbenchPlot(trend: trend, hourly: showToday).equatable()
+                .frame(maxHeight: .infinity).padding(.top, 5)
         }
-        .padding(.horizontal, 19).padding(.top, 17).padding(.bottom, 15)
-        .frame(height: 225)
-        .background {
-            if glass, let image = HarborGlassArtwork.backdrop {
-                GeometryReader { geometry in
-                    Image(nsImage: image).resizable().scaledToFill()
-                        .frame(width: geometry.size.width, height: geometry.size.height, alignment: .trailing)
-                        .clipped()
-                        .overlay {
-                            LinearGradient(colors: palette.dark
-                                ? [Color(harborRGB: 0x202a47).opacity(0.98), Color(harborRGB: 0x29375c).opacity(0.64)]
-                                : [Color(harborRGB: 0xf5f7ff).opacity(0.96), Color(harborRGB: 0xedf4ff).opacity(0.35)],
-                                startPoint: .topLeading, endPoint: .bottomTrailing)
-                        }
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 22))
-                .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(palette.rim) }
-                .shadow(color: palette.shadow, radius: 12, x: 0, y: 6)
-                .accessibilityHidden(true)
-            } else {
-                HarborGlassSurface(radius: 22)
-            }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("当前代理连接")
     }
 
     private var services: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("连接与服务")
-                .font(.system(size: 15, weight: .semibold))
-                .accessibilityAddTraits(.isHeader)
-            serviceRow("Codex 连接", snapshot.codex, icon: "point.3.connected.trianglepath.dotted",
-                       color: purple, actionTitle: "切换连接", action: onSwitchCodex)
-            serviceRow("ChatGPT 接入", snapshot.chatGPT, icon: "desktopcomputer", color: palette.green,
-                       actionTitle: "检测 MCP", action: onCheckMCP)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14).padding(.top, 16).padding(.bottom, 14)
-        .frame(height: 225)
-        .harborGlassSurface(radius: 22)
+        VStack(spacing: 0) {
+            service(icon: "globe.asia.australia", title: "网络代理", info: snapshot.proxy, action: onSelectProxy)
+            Rectangle().fill(p.hairline).frame(height: 1)
+            service(icon: "display", title: "ChatGPT 接入", info: snapshot.chatGPT, action: onCheckMCP)
+                .disabled(snapshot.checking)
+        }.padding(.horizontal, 24).padding(.vertical, 4)
     }
 
-    private func serviceRow(_ title: String, _ service: HarborGlassWorkbenchSnapshot.Service, icon: String,
-                            color: Color, actionTitle: String, action: @escaping () -> Void) -> some View {
+    private func service(
+        icon: String, title: String, info: HarborGlassWorkbenchSnapshot.Service,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                tile(icon, color: color, size: 35)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(palette.muted)
-                    Text(service.name).font(.system(size: 15, weight: .semibold)).lineLimit(1)
-                    Text(service.detail).font(.system(size: 11)).foregroundStyle(palette.muted).lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 5) {
-                    badge(service.status, ready: service.ready)
-                    Text(actionTitle).font(.system(size: 10, weight: .medium)).foregroundStyle(palette.accent)
-                }
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 7) {
+                    Image(systemName: icon).font(.system(size: 15, weight: .medium))
+                    Text(title).font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    HStack(spacing: 4) {
+                        Text(info.action)
+                        Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
+                    }.foregroundStyle(p.accent).font(.system(size: 12.5, weight: .semibold))
+                }.foregroundStyle(p.muted)
+                Text(info.name).font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(p.text).lineLimit(1).minimumScaleFactor(0.8)
+                HStack(spacing: 6) {
+                    if info.warning { Image(systemName: "exclamationmark.triangle.fill") }
+                    Text(info.detail).lineLimit(2).minimumScaleFactor(0.9)
+                }.foregroundStyle(info.warning ? amber : p.muted)
+                    .font(.system(size: 12.5, weight: info.warning ? .medium : .regular))
             }
-            .padding(9)
-            .frame(height: 76)
-            .harborGlassSurface(radius: 14, tint: palette.tint, raised: false)
-            .contentShape(RoundedRectangle(cornerRadius: 14))
-        }
-        .buttonStyle(WorkbenchButtonStyle())
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain).help("\(info.name) · \(info.detail)")
     }
 
-    private var overviewMetrics: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("运行概览").font(.system(size: 15, weight: .semibold)).accessibilityAddTraits(.isHeader)
-            HStack(spacing: 0) {
-                overviewMetric("近 7 日请求", icon: "chart.xyaxis.line", color: palette.accent, value: snapshot.requests)
-                Divider().frame(height: 32)
-                overviewMetric("近 7 日 Token", icon: "square.stack.3d.up", color: purple, value: snapshot.tokens)
-                Divider().frame(height: 32)
-                overviewMetric("VPN Gate 候选", icon: "waveform.path",
-                               color: Color(harborRGB: palette.dark ? 0xf6d5a5 : 0x83570f),
-                               value: snapshot.candidateCount.formatted())
-            }
-            .frame(minHeight: 84)
-            .harborGlassSurface(radius: 17)
-        }
-    }
-
-    private func overviewMetric(_ title: String, icon: String, color: Color, value: String) -> some View {
-        HStack(spacing: 9) {
-            tile(icon, color: color, size: 35)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(palette.muted)
-                Text(value).font(.system(size: 19, weight: .semibold)).monospacedDigit().lineLimit(1)
-            }
-        }
-        .padding(.horizontal, 15)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-
-    private var lastActivity: some View {
-        HStack(spacing: 9) {
-            tile("clock.arrow.circlepath", color: palette.muted, size: 35)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(snapshot.activity?.message ?? "暂无活动")
-                    .font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                if let activity = snapshot.activity {
-                    Text(activityLabel(activity.level))
-                        .font(.system(size: 11)).foregroundStyle(palette.muted)
+    private func quickNodes(compact: Bool) -> some View {
+        let nodes = recent ? snapshot.recent : snapshot.favorites
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Text("常用节点").font(.system(size: 17, weight: .semibold))
+                Spacer()
+                HarborLiquidSelection(
+                    values: [false, true], selection: recent,
+                    spacing: 2, inset: 3, radius: 99, onSelect: { showRecent = $0 }
+                ) { value, selected in
+                    Text(value ? "最近使用" : "我的收藏")
+                        .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(selected ? p.text : p.muted).frame(width: 80, height: 28)
+                }.fixedSize()
+            }.frame(height: 34)
+            if nodes.isEmpty {
+                Button(action: onSelectProxy) {
+                    Label(recent ? "前往网络代理选择节点" : "前往网络代理收藏节点", systemImage: recent ? "network" : "star")
+                        .frame(maxWidth: .infinity).frame(height: compact ? 112 : 135)
+                        .contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(p.accent)
+            } else {
+                HStack(spacing: 12) {
+                    ForEach(nodes) { node in
+                        Button {
+                            guard snapshot.canSwitch, !node.pending, !node.selected else { return }
+                            onSelectNode(node.id)
+                        } label: {
+                            jump(node, compact: compact)
+                        }
+                        .buttonStyle(WorkbenchNodeButtonStyle())
+                        .disabled(!snapshot.canSwitch || node.pending || node.selected)
+                        .accessibilityAddTraits(node.selected ? .isSelected : [])
+                        .help([node.name, node.latency, node.latencyTime].compactMap { $0 }.joined(separator: " · "))
+                    }
                 }
             }
-            Spacer(minLength: 0)
-            if let activity = snapshot.activity {
-                Text(activity.timeText).font(.system(size: 11, design: .monospaced)).foregroundStyle(palette.muted)
+        }
+        .padding(.horizontal, 24).padding(.top, 18).padding(.bottom, compact ? 16 : 22)
+        .harborGlassSurface(radius: 22, tint: p.panel)
+    }
+
+    private func jump(_ node: HarborGlassWorkbenchSnapshot.Node, compact: Bool) -> some View {
+        let selected = node.selected
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: compact ? 5 : 8) {
+                Text(node.flag).font(.system(size: compact ? 18 : 21))
+                Text(node.name).font(.system(size: compact ? 14 : 16, weight: .semibold))
+                    .lineLimit(1).truncationMode(.middle).allowsTightening(true).minimumScaleFactor(0.76)
+                    .foregroundStyle(selected ? p.accent : p.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: selected ? "checkmark.circle.fill" : node.pending ? "hourglass" : "arrow.up.right")
+                    .font(.system(size: selected ? 16 : 13, weight: .semibold))
+                    .foregroundStyle(selected ? p.accent : p.muted.opacity(0.8))
+            }.frame(height: 29)
+            Text(node.kind).font(.system(size: 12, weight: .medium)).foregroundStyle(p.muted).padding(.top, 4)
+            Spacer(minLength: 1)
+            HStack(spacing: 6) {
+                Image(systemName: "gauge.with.dots.needle.50percent")
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(p.muted)
+                Text(node.latency).font(.system(size: 12, weight: .medium))
+                    .monospacedDigit().foregroundStyle(p.muted)
+                Spacer(minLength: 1)
+                if selected || node.pending {
+                    Text(node.pending ? "切换中" : "使用中")
+                        .font(.system(size: 12, weight: .semibold)).foregroundStyle(p.accent)
+                }
+            }.frame(height: 19).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .padding(.horizontal, compact ? 12 : 17).padding(.vertical, 15)
+        .frame(maxWidth: .infinity).frame(height: compact ? 112 : 135)
+        .harborGlassSurface(radius: 17, tint: selected ? p.selected.opacity(0.86) : p.panel.opacity(0.8), raised: false)
+        .overlay {
+            RoundedRectangle(cornerRadius: 17, style: .continuous)
+                .strokeBorder(selected ? p.accent.opacity(0.54) : p.rim.opacity(0.45), lineWidth: selected ? 1.25 : 1)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 17))
+    }
+
+    private var changes: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("最近连接变更").font(.system(size: 17, weight: .semibold))
+                Spacer()
+                Button("查看统计", action: onAnalytics).buttonStyle(.plain).foregroundStyle(p.accent)
+            }.frame(height: 56)
+            ForEach(snapshot.changes) { change in
+                Rectangle().fill(p.hairline).frame(height: 1)
+                HStack(spacing: 12) {
+                    Image(systemName: change.succeeded ? "checkmark.circle" : "exclamationmark.circle")
+                        .font(.system(size: 15, weight: .semibold)).foregroundStyle(change.succeeded ? p.green : amber)
+                    Text(change.title).font(.system(size: 14, weight: .semibold)).frame(width: 114, alignment: .leading)
+                    Text(change.detail).lineLimit(1)
+                    Spacer()
+                    Text(change.time).font(.system(size: 12)).monospacedDigit().foregroundStyle(p.muted)
+                }.frame(height: 49)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 52)
-        .harborGlassSurface(radius: 17)
-    }
-
-    private func tile(_ icon: String, color: Color, size: CGFloat) -> some View {
-        Image(systemName: icon)
-            .font(.system(size: size * 0.52, weight: .medium))
-            .foregroundStyle(color)
-            .frame(width: size, height: size)
-            .background(color.opacity(palette.dark ? 0.19 : 0.10), in: RoundedRectangle(cornerRadius: size * 0.31))
-            .accessibilityHidden(true)
-    }
-
-    private func badge(_ title: String, ready: Bool) -> some View {
-        HarborCapsuleTag(title: title, leading: .dot(ready ? palette.green : palette.muted),
-                        color: ready ? palette.green : palette.muted,
-                        fill: ready ? palette.greenFill : palette.tint)
-    }
-
-    private var purple: Color { Color(harborRGB: palette.dark ? 0xd6c5ff : 0x6543b9) }
-
-    private func activityLabel(_ level: HarborLogEntry.Level) -> String {
-        switch level {
-        case .info: "活动记录"
-        case .success: "操作完成"
-        case .error: "需要检查"
-        }
+        .padding(.horizontal, 24).padding(.bottom, 5)
+        .harborGlassSurface(radius: 22, tint: p.panel)
     }
 }
 
-private struct WorkbenchButtonStyle: ButtonStyle {
-    @Environment(\.harborGlassEnabled) private var glass
-    @Environment(\.harborGlassMotionEnabled) private var motion
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
+/// The current node is read-only, not unavailable. Keep its blue selected
+/// surface and status legible instead of applying the default disabled fade.
+private struct WorkbenchNodeButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(glass && motion && !reduceMotion && configuration.isPressed ? 0.985 : 1)
-            .opacity(configuration.isPressed ? 0.87 : 1)
-            .animation(glass && motion && !reduceMotion ? .easeOut(duration: 0.17) : nil, value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+    }
+}
+
+/// Keep Swift Charts independent of frequent proxy state changes.
+private struct WorkbenchPlot: View, Equatable {
+    let trend: HarborGlassWorkbenchSnapshot.Trend
+    let hourly: Bool
+    @Environment(\.colorScheme) private var scheme
+    private var p: HarborGlassPalette { .init(scheme: scheme) }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.trend == rhs.trend && lhs.hourly == rhs.hourly
+    }
+
+    var body: some View {
+        let peak = max(1, trend.counts.max() ?? 0)
+        let magnitude = max(1, Int(pow(10.0, floor(log10(Double(peak) / 3)))))
+        let step = ([1, 2, 5, 10].first { $0 * magnitude * 4 >= peak } ?? 10) * magnitude
+        let ceiling = max(3, (peak + step - 1) / step) * step
+        if trend.counts.allSatisfy({ $0 == 0 }) {
+            Label("这段时间还没有请求", systemImage: "chart.xyaxis.line")
+                .foregroundStyle(p.muted).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+
+            Chart {
+                ForEach(trend.counts.indices, id: \.self) { i in
+                    let num = trend.counts[i]
+                    AreaMark(x: .value("日期", i), y: .value("请求次数", num))
+                        .interpolationMethod(.monotone)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [p.accent.opacity(0.26), p.accent.opacity(0.012)], startPoint: .top,
+                                endPoint: .bottom))
+                    LineMark(x: .value("日期", i), y: .value("请求次数", num))
+                        .interpolationMethod(.monotone)
+                        .lineStyle(StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+                        .foregroundStyle(p.accent)
+                    if !hourly || i == trend.counts.count - 1 {
+                        PointMark(x: .value("日期", i), y: .value("请求次数", num))
+                            .symbolSize(i == trend.counts.count - 1 ? 94 : 48)
+                            .foregroundStyle(p.accent)
+                        PointMark(x: .value("日期", i), y: .value("请求次数", num))
+                            .symbolSize(i == trend.counts.count - 1 ? 23 : 14)
+                            .foregroundStyle(Color.white)
+                    }
+                }
+            }
+            .chartLegend(.hidden)
+            .chartXScale(domain: 0...(hourly ? 23 : 6), range: .plotDimension(startPadding: 14, endPadding: 18))
+            .chartYScale(domain: 0...ceiling)
+            .chartXAxis {
+                AxisMarks(values: hourly ? [0, 4, 8, 12, 16, 20, 23] : [0, 1, 2, 3, 4, 5, 6]) { value in
+                    AxisValueLabel(centered: false, anchor: .top, collisionResolution: .disabled) {
+                        if let i = value.as(Int.self), trend.labels.indices.contains(i) {
+                            Text(trend.labels[i]).font(
+                                .system(size: 11.5, weight: i == trend.counts.count - 1 ? .semibold : .medium)
+                            )
+                            .foregroundStyle(i == trend.counts.count - 1 ? p.accent : p.muted).padding(.top, 6)
+                        }
+                    }
+                }
+            }
+            .chartYAxis {
+                AxisMarks(position: .leading, values: Array(stride(from: 0, through: ceiling, by: step))) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.7, dash: [3, 4])).foregroundStyle(p.hairline)
+                    AxisValueLabel {
+                        Text(String(value.as(Int.self) ?? 0)).font(.system(size: 11)).foregroundStyle(p.muted)
+                    }
+                }
+            }
+
+        }
     }
 }

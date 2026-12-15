@@ -270,7 +270,9 @@ struct AppShellView: View {
             },
             onSelectProxy: {
                 openProxy(subscriptionID: (networkProxy.automaticMember ?? networkProxy.activeNode)?.subscriptionID)
-            }
+            },
+            onAnalytics: { mainPage = .analytics },
+            onLocalAccess: { mainPage = .localAccess }
         )
     }
 

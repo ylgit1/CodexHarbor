@@ -49,6 +49,7 @@ private struct HarborProxyState: Codable, Equatable, Sendable {
     var resumeConnectionOnLaunch: Bool?
     var resumeNativeSelectionOnLaunch: Bool?
     var lastNativeSelection: SavedNativeSelection?
+    var recentNodeIDs: [String]?
     var connectionIntentActive: Bool?
     var keepProxyOnGUIQuit: Bool?
     var switchMode: HarborProxySwitchMode?
@@ -1437,6 +1438,10 @@ final class HarborProxyManager: ObservableObject {
                 guard !shuttingDownConnection else { return }
                 store = state
                 nodes = state.nodes
+                if state.recentNodeIDs == nil, let saved = state.lastNativeSelection,
+                   nodes.first(where: { $0.id == saved.nodeID })?.endpointSignature == saved.endpointSignature {
+                    store.recentNodeIDs = [saved.nodeID]
+                }
                 nodeServerLocations = state.nodeServerLocations ?? [:]
                 nodeNetworkEvidence = state.nodeNetworkEvidence ?? [:]
                 nodeServerResolvedAt = state.nodeServerResolvedAt ?? [:]
@@ -1944,6 +1949,10 @@ final class HarborProxyManager: ObservableObject {
                 await applySystemProxy(policy: policy)
             }
             guard transactionValid() else { return }
+            // Remember a manual choice only after the current transaction is confirmed.
+            if userInitiated, let node {
+                store.recentNodeIDs = WorkbenchNodes.recent([node.id] + recentNodeIDs)
+            }
             store.lastNativeSelection = node.flatMap { candidate in
                 guard relayRoute == nil, HarborMihomoCatalog.permitsAutomaticProbes(protocolName: candidate.protocolName)
                 else { return nil }
@@ -2349,6 +2358,9 @@ final class HarborProxyManager: ObservableObject {
         nodeExitNetworkEvidence = nodeExitNetworkEvidence.filter { validNodeIDs.contains($0.key) }
         store.nodeExitNetworkEvidence = nodeExitNetworkEvidence
         store.probeResults = probeResults
+        if let recent = store.recentNodeIDs {
+            store.recentNodeIDs = WorkbenchNodes.recent(recent, valid: validNodeIDs)
+        }
         store.downloadResults = downloadResults.filter { validNodeIDs.contains($0.key) }
         store.subscriptions = subscriptions
         store.selectedID = nil
@@ -3161,7 +3173,9 @@ final class HarborProxyManager: ObservableObject {
         }
     }
 
-    private var favoriteNodeIDs: Set<String> {
+    var recentNodeIDs: [String] { store.recentNodeIDs ?? [] }
+
+    var favoriteNodeIDs: Set<String> {
         Set(UserDefaults.standard.stringArray(forKey: Self.favoriteNodeIDsKey) ?? [])
     }
 
@@ -3169,6 +3183,7 @@ final class HarborProxyManager: ObservableObject {
                                         keeping remaining: [HarborProxyNode]) {
         guard !replacements.isEmpty else { return }
         let favorites = favoriteNodeIDs
+        store.recentNodeIDs = WorkbenchNodes.recent(recentNodeIDs, replacing: replacements)
         let mergedFavorites = Set(favorites.map { replacements[$0] ?? $0 })
         if mergedFavorites != favorites {
             UserDefaults.standard.set(mergedFavorites.sorted(), forKey: Self.favoriteNodeIDsKey)
@@ -3219,6 +3234,7 @@ final class HarborProxyManager: ObservableObject {
         try validateCatalogSize(nodes: merged.nodes.count, subscriptions: subscriptions.count)
         mergeDuplicateMetadata(merged.replacementIDs, keeping: merged.nodes)
         let favorites = favoriteNodeIDs
+        store.recentNodeIDs = WorkbenchNodes.recent(recentNodeIDs, replacing: merged.rotatedFavoriteIDs)
         let rotatedFavorites = Set(favorites.map { merged.rotatedFavoriteIDs[$0] ?? $0 })
         if rotatedFavorites != favorites {
             UserDefaults.standard.set(rotatedFavorites.sorted(), forKey: Self.favoriteNodeIDsKey)

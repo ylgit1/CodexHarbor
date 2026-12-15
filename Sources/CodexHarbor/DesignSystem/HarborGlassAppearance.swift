@@ -91,7 +91,6 @@ enum HarborGlassArtwork {
         return Bundle.main.bundleURL.pathExtension == "app" ? .main : .module
     }()
     static let backdrop = image("HarborGlassBackdrop", extension: "jpg")
-    static let mark = image("HarborGlassMark", extension: "png")
 
     private static func image(_ name: String, extension suffix: String) -> NSImage? {
         resources.url(forResource: name, withExtension: suffix).flatMap(NSImage.init(contentsOf:))

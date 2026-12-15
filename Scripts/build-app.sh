@@ -122,6 +122,7 @@ fi
 sign_identity="${CODEX_HARBOR_SIGN_IDENTITY:-auto}"
 sign_keychain_args=()
 sign_keychain_lookup_args=()
+signing_profile_to_unlock=""
 if [[ -n "${CODEX_HARBOR_SIGN_KEYCHAIN:-}" ]]; then
   if [[ "$sign_identity" == "auto" || "$sign_identity" == "-" || ! -f "$CODEX_HARBOR_SIGN_KEYCHAIN" ]]; then
     echo "显式签名钥匙串需要有效文件及明确的代码签名身份。" >&2
@@ -159,7 +160,7 @@ if [[ "$sign_identity" == "auto" ]] && {
       echo "指定的签名配置与已安装版本不同。请选用原证书，打包已停止。" >&2
       exit 6
     fi
-    /usr/bin/swift -suppress-warnings "$project_root/Scripts/unlock-local-signing.swift" "$local_signing_profile"
+    signing_profile_to_unlock="$local_signing_profile"
     sign_identity="$profile_identity"
     signing_keychain="$(/usr/bin/plutil -extract keychainPath raw -o - "$local_signing_profile")"
     sign_keychain_args=(--keychain "$signing_keychain")
@@ -169,22 +170,30 @@ fi
 if [[ "$sign_identity" == "auto" && -n "$installed_signer" ]]; then
   sign_identity="$installed_signer"
 fi
-available_identities="$(/usr/bin/security find-identity -v -p codesigning "${sign_keychain_lookup_args[@]}" 2>/dev/null)"
-if [[ "$sign_identity" == "auto" ]]; then
-  sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Apple Development: / { print $2; exit }')"
-  if [[ -z "$sign_identity" ]]; then
-    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Developer ID Application: / { print $2; exit }')"
+# Identity discovery is read-only. A locked dedicated keychain may hide its
+# identity; defer that case until the final signing phase instead of opening a
+# password dialog before a long build.
+resolve_signing_identity() {
+  local available_identities signer selected
+  selected="$sign_identity"
+  available_identities="$(/usr/bin/security find-identity -v -p codesigning "${sign_keychain_lookup_args[@]}" 2>/dev/null)" || return 1
+  if [[ "$selected" == auto ]]; then
+    selected="$(print -r -- "$available_identities" | /usr/bin/awk '/"Apple Development: / { print $2; exit }')"
+    if [[ -z "$selected" ]]; then
+      selected="$(print -r -- "$available_identities" | /usr/bin/awk '/"Developer ID Application: / { print $2; exit }')"
+    fi
+    if [[ -z "$selected" ]]; then
+      selected="$(print -r -- "$available_identities" | /usr/bin/awk '/"Codex Harbor Local Code Signing/ { print $2; exit }')"
+    fi
+    [[ -n "$selected" ]] || selected="-"
   fi
-  # Free local-only alternative: a persistent self-signed Code Signing
-  # identity created once with Keychain Access Certificate Assistant.
-  if [[ -z "$sign_identity" ]]; then
-    sign_identity="$(print -r -- "$available_identities" | /usr/bin/awk '/"Codex Harbor Local Code Signing/ { print $2; exit }')"
+  if [[ "$selected" == "-" ]]; then
+    [[ "$install_app" == false && -z "$installed_signer" && "${CODEX_HARBOR_REQUIRE_DEVELOPER_ID:-0}" != 1 ]] || return 1
+    sign_identity="-"
+    sign_authority=""
+    return 0
   fi
-  if [[ -z "$sign_identity" ]]; then sign_identity="-"; fi
-fi
-sign_authority=""
-if [[ "$sign_identity" != "-" ]]; then
-  signer="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' -v selected="$sign_identity" '
+  signer="$(print -r -- "$available_identities" | /usr/bin/awk -F '"' -v selected="$selected" '
     NF >= 3 {
       split($1, fields, " ")
       if ($2 == selected || toupper(fields[2]) == toupper(selected)) {
@@ -193,29 +202,51 @@ if [[ "$sign_identity" != "-" ]]; then
       }
     }
     END { if (count == 1) print result; else exit 1 }
-  ')" || {
-    echo "无法唯一匹配指定的签名证书。请使用有效证书的完整名称或指纹。" >&2
-    exit 6
-  }
-  sign_identity="${signer%%$'\t'*}"
-  sign_authority="${signer#*$'\t'}"
-fi
-if [[ -n "$installed_signer" && "$sign_identity" != "$installed_signer" ]]; then
-  echo "签名证书指纹与已安装版本不同，生成的包不能作为原位升级使用。请重新选择原证书。" >&2
-  exit 6
-fi
-if [[ "$sign_identity" != "-" ]]; then
-  echo "==> 稳定代码签名身份：$sign_authority"
-else
-  if [[ "$install_app" == true ]]; then
-    echo "应用与代理助手需要使用相同的持久签名。" >&2
-    exit 6
+  ')" || return 1
+  local fingerprint="${signer%%$'\t'*}"
+  local authority="${signer#*$'\t'}"
+  [[ -z "$installed_signer" || "$fingerprint" == "$installed_signer" ]] || return 1
+  if [[ "${CODEX_HARBOR_REQUIRE_DEVELOPER_ID:-0}" == 1 && "$authority" != "Developer ID Application:"* ]]; then
+    return 1
   fi
-  echo "==> 临时签名仅用于开发构建，代理助手需要持久签名。" >&2
-  echo "    更新 Agent 后，macOS 可能要求重新开启辅助功能和屏幕录制授权。" >&2
-  echo "    免费方案：用钥匙串访问 → 证书助理创建「Codex Harbor Local Code Signing」自签名代码签名证书。" >&2
-  echo "    或者登录 Xcode 的免费 Apple Account / Personal Team 创建开发证书。" >&2
+  sign_identity="$fingerprint"
+  sign_authority="$authority"
+}
+
+sign_authority=""
+signing_noninteractive="${CODEX_HARBOR_SIGNING_NONINTERACTIVE:-0}"
+if [[ "$signing_noninteractive" != 0 && "$signing_noninteractive" != 1 ]]; then
+  echo "CODEX_HARBOR_SIGNING_NONINTERACTIVE 必须为 0 或 1。" >&2
+  exit 2
 fi
+signing_timeout="${CODEX_HARBOR_SIGNING_TIMEOUT:-120}"
+if [[ "$signing_timeout" != <-> ]] || (( signing_timeout < 1 || signing_timeout > 600 )); then
+  echo "CODEX_HARBOR_SIGNING_TIMEOUT 必须为 1–600 秒。" >&2
+  exit 2
+fi
+signing_command() {
+  local stage="$1"
+  shift
+  python3 "$project_root/Scripts/signing-command.py" "$signing_timeout" "$stage" "$@"
+}
+prepare_signing() {
+  echo "==> 签名前检查：确认原签名身份与私钥访问权限"
+  if [[ -n "$signing_profile_to_unlock" ]]; then
+    local -a unlock_args
+    unlock_args=( "$signing_profile_to_unlock" )
+    if [[ "$signing_noninteractive" == 1 ]]; then unlock_args+=(--non-interactive); fi
+    signing_command "解锁 Harbor 签名钥匙串" /usr/bin/swift -suppress-warnings "$project_root/Scripts/unlock-local-signing.swift" "${unlock_args[@]}" || return 6
+  fi
+  if ! resolve_signing_identity; then
+    echo "无法匹配原签名身份或证书无效。请检查证书及私钥，不会换签。" >&2
+    return 6
+  fi
+  if [[ "$sign_identity" != "-" ]]; then
+    echo "==> 稳定代码签名身份：$sign_authority"
+  else
+    echo "==> 临时签名仅用于离线开发构建，不可安装。" >&2
+  fi
+}
 
 digest_inputs() { python3 "$project_root/Scripts/package-digest.py" "$@"; }
 hash_lines() { printf '%s\n' "$@" | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'; }
@@ -278,20 +309,27 @@ if [[ -n "$(git -C "$project_root" status --porcelain 2>/dev/null)" ]]; then
   build_commit="${build_commit}-dirty"
 fi
 release_tag="$(git -C "$project_root" describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)"
-package_inputs=("$project_root/Scripts/build-app.sh" "$project_root/Resources/Info.plist"
+package_inputs=("$project_root/Scripts/build-app.sh" "$project_root/Scripts/unlock-local-signing.swift"
+                "$project_root/Scripts/signing-command.py" "$project_root/Resources/Info.plist"
                 "$project_root/Resources/AppIcon.icns" "$project_root/Resources/GeoData"
                 "$project_root/Resources/Mihomo/$host_arch" "$project_root/Resources/Mihomo/LICENSE"
                 "$project_root/Resources/Mihomo/README.md" "$project_root/Resources/Yams")
 if [[ -d "$project_root/Resources/Dashboard" ]]; then package_inputs+=("$project_root/Resources/Dashboard"); fi
 resource_digest="$(digest_inputs "${package_inputs[@]}")"
-package_key="$(hash_lines "$output_digest" "$resource_digest" "$sign_identity" "$sign_authority" \
-  "$build_number" "$build_commit" "$release_tag")"
+compute_package_key() {
+  hash_lines "$output_digest" "$resource_digest" "$sign_identity" "$sign_authority" \
+    "$build_number" "$build_commit" "$release_tag"
+}
 package_receipt="$state_dir/app"
-if [[ -f "$package_receipt" && -d "$app_path" ]]; then
+# Reuse an already signed package without unlocking its private key. If the
+# identity cannot be read while locked, continue to resource preparation.
+if resolve_signing_identity && [[ -f "$package_receipt" && -d "$app_path" ]]; then
+  package_key="$(compute_package_key)"
   read -r packaged_key packaged_digest < "$package_receipt" || true
   if [[ "${packaged_key:-}" == "$package_key" && -n "${packaged_digest:-}" &&
-        "$(digest_inputs "$app_path")" == "$packaged_digest" ]]; then
-    echo "==> 已核对签名应用，复用：$app_path"
+        "$(digest_inputs "$app_path")" == "$packaged_digest" ]] &&
+        /usr/bin/codesign --verify --deep --strict "$app_path"; then
+    echo "==> 已核对签名应用，复用：$app_path（无需解锁私钥）"
     if [[ "$install_app" == true ]]; then python3 "$project_root/Scripts/install-app.py" "$app_path"; fi
     exit 0
   fi
@@ -369,19 +407,44 @@ chmod 755 "$mihomo_destination/mihomo"
 "$mihomo_destination/mihomo" -v >/dev/null
 echo "==> 已内置 Mihomo 与地区资源（$host_arch）"
 chmod 755 "$staging_app_path/Contents/MacOS/CodexHarbor" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
+# All potentially slow compilation and resource preparation is finished.
+# Unlock only now; never change the configured keychain timeout or ACL.
+prepare_signing || exit 6
+package_key="$(compute_package_key)"
+
 # Sign nested executables first, then the enclosing app. Avoid --deep when
 # signing: it can re-sign nested code with an unexpected identity.
 sign_options=()
 if [[ "$sign_authority" == "Developer ID Application:"* ]]; then
   sign_options=(--options runtime --timestamp)
 fi
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.mihomo" "$mihomo_destination/mihomo"
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.agent" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent"
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.usage-card-agent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" --identifier "com.codexharbor.proxy-agent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
-codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" "$staging_app_path"
+sign_component() {
+  local stage="$1"
+  shift
+  signing_command "$stage" /usr/bin/codesign --force "${sign_options[@]}" --sign "$sign_identity" "${sign_keychain_args[@]}" "$@" || {
+    echo "签名未完成，保留当前安装及 Release 编译缓存；解锁/授权后可执行 package-only 重试。" >&2
+    return 6
+  }
+}
+# Exercise the same key and codesign path on a disposable local Mach-O before
+# touching the staged components. Never modify installed or cached binaries.
+if [[ "$sign_identity" != "-" ]]; then
+  (
+    probe_dir="$(/usr/bin/mktemp -d "$state_dir/signing-probe.XXXXXXXX")"
+    trap '/bin/rm -rf -- "$probe_dir"' EXIT
+    /bin/cp /usr/bin/true "$probe_dir/probe"
+    sign_component "私钥签名预检" --identifier com.codexharbor.signing-probe "$probe_dir/probe" || exit 6
+    signing_command "验证签名预检" /usr/bin/codesign --verify --strict "$probe_dir/probe" || exit 6
+  ) || exit 6
+fi
 
-codesign --verify --deep --strict "$staging_app_path"
+sign_component "签名 Mihomo" --identifier "com.codexharbor.mihomo" "$mihomo_destination/mihomo"
+sign_component "签名 ChatGPT Agent" --identifier "com.codexharbor.agent" "$staging_app_path/Contents/Helpers/HarborChatGPTAgent"
+sign_component "签名 Usage Card Agent" --identifier "com.codexharbor.usage-card-agent" "$staging_app_path/Contents/Helpers/HarborUsageCardAgent"
+sign_component "签名 Proxy Agent" --identifier "com.codexharbor.proxy-agent" "$staging_app_path/Contents/Helpers/HarborProxyAgent"
+sign_component "签名主应用" "$staging_app_path"
+
+signing_command "完整应用验签" /usr/bin/codesign --verify --deep --strict "$staging_app_path" || exit 6
 plutil -lint "$staging_app_path/Contents/Info.plist"
 if [[ "$(digest_inputs "${package_inputs[@]}")" != "$resource_digest" ||
       "$(digest_inputs "${release_files[@]}")" != "$output_digest" ||

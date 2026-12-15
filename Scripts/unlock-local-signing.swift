@@ -39,7 +39,8 @@ func unlockWithPrompt(_ keychain: SecKeychain, identity: String) -> OSStatus {
 }
 
 do {
-    guard CommandLine.arguments.count == 2 else {
+    let nonInteractive = CommandLine.arguments.count == 3 && CommandLine.arguments[2] == "--non-interactive"
+    guard CommandLine.arguments.count == 2 || nonInteractive else {
         fail("缺少本地签名配置，已停止打包")
     }
     let profileURL = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
@@ -94,6 +95,10 @@ do {
                 SecKeychainUnlock(keychain, UInt32(password.utf8.count), $0, true)
             }
         } else {
+            guard !nonInteractive else {
+                fail("专用签名钥匙串已锁定，需要在 Mac 上解锁；无人值守模式不会弹出密码框")
+            }
+            FileHandle.standardError.write(Data("请在 Mac 上输入 Harbor 签名钥匙串密码，或取消本次打包。\n".utf8))
             status = MainActor.assumeIsolated { unlockWithPrompt(keychain, identity: profile.identity) }
         }
         guard status == errSecSuccess else {

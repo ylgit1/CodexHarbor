@@ -6,6 +6,7 @@ import importlib.util
 import os
 from pathlib import Path
 import plistlib
+import subprocess
 import sys
 import tempfile
 import threading
@@ -25,6 +26,43 @@ def load_script(name):
 
 installer = load_script("install-app")
 publisher = load_script("publish-gitee-release")
+
+
+class SigningWorkflowTests(unittest.TestCase):
+    def stage(self, timeout, *argv):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("signing-command.py")),
+             str(timeout), "fixture signing stage", *argv],
+            capture_output=True, text=True, timeout=8,
+        )
+
+    def test_signing_command_success_and_failure(self):
+        success = self.stage(3, sys.executable, "-c", "print('fixture-ok')")
+        self.assertEqual(success.returncode, 0)
+        self.assertIn("fixture-ok", success.stdout)
+        failure = self.stage(3, sys.executable, "-c", "raise SystemExit(7)")
+        self.assertEqual(failure.returncode, 6)
+        self.assertIn("退出码 7", failure.stderr)
+        self.assertIn("不会自动换签", failure.stderr)
+
+    def test_signing_command_times_out(self):
+        result = self.stage(1, sys.executable, "-c", "import time; time.sleep(30)")
+        self.assertEqual(result.returncode, 124)
+        self.assertIn("超时或取消", result.stderr)
+
+    def test_signing_command_rejects_invalid_timeout(self):
+        result = self.stage(0, sys.executable, "-c", "raise SystemExit(0)")
+        self.assertEqual(result.returncode, 2)
+
+    def test_unlock_is_after_build_and_resource_preparation(self):
+        script = Path(__file__).with_name("build-app.sh").read_text()
+        late_unlock = script.index("prepare_signing || exit 6")
+        self.assertLess(script.index("swift build --disable-sandbox"), late_unlock)
+        self.assertLess(script.index('echo "==> 已内置 Mihomo'), late_unlock)
+        self.assertLess(script.index('echo "==> 已核对签名应用，复用'), late_unlock)
+        self.assertLess(late_unlock, script.index('sign_component "私钥签名预检"'))
+        self.assertLess(script.index('sign_component "私钥签名预检"'), script.index('sign_component "签名 Mihomo"'))
+        self.assertLess(script.index('signing_command "完整应用验签"'), script.index('mv "$staging_app_path" "$app_path"'))
 
 
 class PackagingWorkflowTests(unittest.TestCase):

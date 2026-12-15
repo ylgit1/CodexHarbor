@@ -37,43 +37,90 @@ struct HarborSidebarView: View {
     let selection: HarborMainPage
     let onSelect: (HarborMainPage) -> Void
 
-    @Environment(\.harborGlassEnabled) private var glass
+    var body: some View {
+        GeometryReader { bounds in
+            let small = bounds.size.width < 170
+            HarborLiquidSelection(
+                values: [.connections, .analytics, .localAccess, .networkProxy],
+                selection: selection, axis: .vertical, spacing: small ? 4 : 5, inset: 0,
+                radius: 99, showsTrack: false,
+                sectionTitle: { page in
+                    switch page {
+                    case .connections: "工作区"
+                    case .localAccess: "服务"
+                    default: nil
+                    }
+                }, onSelect: onSelect
+            ) { page, selected in
+                HarborNavigationLabel(page: page, small: small, selected: selected)
+            }
+            .padding(.horizontal, small ? 8 : 11)
+            .padding(.top, min(46, max(16, (bounds.size.height - 596) * 0.16 + 18)).rounded())
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("侧栏导航")
+        }
+    }
+}
+
+private struct HarborNavigationLabel: View {
+    let page: HarborMainPage
+    let small: Bool
+    let selected: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.harborGlassEnabled) private var glass
+
+    private var symbol: String {
+        switch page {
+        case .analytics: "chart.bar.fill"
+        case .localAccess: "desktopcomputer"
+        case .networkProxy: "globe.asia.australia"
+        default: page.icon
+        }
+    }
+
+    private var color: Color {
+        let dark = scheme == .dark
+        switch page {
+        case .connections: return Color(harborRGB: dark ? 0xbeafff : 0x6047cb)
+        case .localAccess: return Color(harborRGB: dark ? 0x75debd : 0x087c68)
+        case .networkProxy: return Color(harborRGB: dark ? 0x8ccaff : 0x1465bc)
+        default: return HarborGlassPalette(scheme: scheme).accent
+        }
+    }
 
     var body: some View {
         let palette = HarborGlassPalette(scheme: scheme)
-        VStack(alignment: .leading, spacing: 8) {
-            HarborLiquidSelection(
-                values: [.connections, .analytics, .localAccess, .networkProxy],
-                selection: selection, axis: .vertical, spacing: 7, inset: 2,
-                radius: 99, showsTrack: false, onSelect: onSelect
-            ) { page, selected in
-                HarborCapsuleLabel(title: page.title, leading: .symbol(page.icon),
-                                   size: .navigation, emphasized: selected)
-                    .foregroundStyle(selected ? palette.accent : palette.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("侧栏导航")
-
-            Spacer(minLength: 12)
-            if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
-                Rectangle().fill(palette.hairline).frame(height: 1).padding(.horizontal, 4)
-                HarborCapsuleLabel(title: "版本 \(version)", leading: .symbol("rectangle.stack"), size: .small)
-                    .foregroundStyle(palette.muted)
-            }
+        HStack(spacing: small ? 8 : 11) {
+            Image(systemName: symbol)
+                .font(.system(size: small ? 15.5 : 17, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(color)
+                .frame(width: small ? 28 : 31, height: small ? 28 : 31)
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: small ? 9 : 10, style: .continuous)
+                    shape.fill(color.opacity(0.12))
+                    if glass {
+                        shape.fill(LinearGradient(colors: [.white.opacity(palette.dark ? 0.14 : 0.6),
+                                                           .white.opacity(0.03), color.opacity(0.065)],
+                                                  startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .overlay(shape.strokeBorder(palette.rim, lineWidth: 0.8))
+                            .shadow(color: color.opacity(0.085), radius: 3, y: 2)
+                    }
+                }
+            Text(page.title)
+                .font(.system(size: small ? 12.5 : 13.5, weight: .semibold))
+                .foregroundStyle(selected ? palette.accent : palette.text)
+                .lineLimit(1).allowsTightening(true).minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 8)
+                .overlay(alignment: .trailing) {
+                    if selected {
+                        Circle().fill(palette.accent).frame(width: 5, height: 5)
+                    }
+                }
         }
-        .padding(.top, 16)
-        .padding(.bottom, 8)
-        .padding(.horizontal, 9)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background {
-            if glass {
-                LinearGradient(colors: [palette.tint, palette.panel, palette.tint],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-            } else {
-                HarborColors.sidebarBackground
-            }
-        }
+        .padding(.horizontal, small ? 8 : 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: small ? 44 : 48)
     }
 }

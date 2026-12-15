@@ -23,9 +23,13 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [v0.1.46 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.46/Codex-Harbor-v0.1.46-local-arm64.dmg)
-- [v0.1.46 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.46)
-- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.46/SHA256SUMS)
+- [v0.1.47 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.47/Codex-Harbor-v0.1.47-local-arm64.dmg)
+- [v0.1.47 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.47)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.47/SHA256SUMS)
+
+**v0.1.47 更新**
+
+工作台展示当前 Codex 连接的最近请求，可切换查看今天和近 7 天的请求趋势与 Token 用量。常用节点支持从收藏和最近使用中直接切换。侧栏按工作区和服务分组，去掉顶部品牌标识与侧栏分隔线。 打包部署在编译及资源准备完成后才解锁原签名钥匙串，增加私钥签名预检、阶段超时和失败后复用编译缓存。
 
 **v0.1.46 更新**
 
@@ -608,6 +612,28 @@ GitHub Actions 的 macOS 工作流会运行测试、Release 打包，并创建�
 ### 构建与打包
 
 `./Scripts/build-app.sh fast` 使用同一套本机安装流程。`full` 选择完整优化模式。`package-only` 复用已核对的 Release 二进制，输入变化时由 `fast` 更新编译产物。
+
+本机打包在 Release 编译、资源准备及缓存检查完成之后，才检查并解锁原签名钥匙串。随后在临时 Mach-O 文件上执行真实签名预检，再签署内核、各 Agent 和主应用。已通过签名和摘要校验的应用包可直接复用，无需重新使用私钥。签名失败时不会覆盖已安装应用或删除可复用的编译产物，也不会自动更换证书、修改钥匙串锁定时间或放宽私钥权限。
+
+交互式解锁及各签名阶段默认最多等待 120 秒（可通过 `CODEX_HARBOR_SIGNING_TIMEOUT` 设置为 1–600 秒）。对于后台任务，可禁用 Harbor 自己的密码输入弹窗；若专用钥匙串已锁定且没有原有自动解锁配置，则明确报错退出：
+
+```bash
+CODEX_HARBOR_SIGNING_NONINTERACTIVE=1 ./Scripts/deploy-latest.sh
+```
+
+若签名失败，先在 Mac 上解锁原签名钥匙串或处理系统授权，再复用编译结果重试：
+
+```bash
+./Scripts/build-app.sh package-only
+```
+
+只验证打包流程而不替换本机应用：
+
+```bash
+./Scripts/build-app.sh package-only --no-install
+```
+
+系统自身的私钥授权仍可能要求人工确认，签名阶段超时后会停止；无人值守选项不绕过 macOS 权限策略。
 
 仅准备应用与分发包：
 

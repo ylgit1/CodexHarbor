@@ -23,9 +23,13 @@ Codex Harbor 是一个面向 macOS 开发者的原生桌面应用。它把原本
 
 ## 下载安装
 
-- [v0.1.47 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.47/Codex-Harbor-v0.1.47-local-arm64.dmg)
-- [v0.1.47 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.47)
-- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.47/SHA256SUMS)
+- [v0.1.48 DMG · GitHub](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.48/Codex-Harbor-v0.1.48-local-arm64.dmg)
+- [v0.1.48 发行版 · Gitee](https://gitee.com/yangxiaoyong01/CodexHarbor/releases/tag/v0.1.48)
+- [SHA-256 校验清单](https://github.com/ylgit1/CodexHarbor/releases/download/v0.1.48/SHA256SUMS)
+
+**v0.1.48 更新**
+
+网络代理支持从文件导入单个 Peer 的 WireGuard 配置，包括仅使用 IPv6 的全隧道配置。导入时保留内置 WARP 和当前连接。手动导入要求跳过 TLS 证书校验的 Hysteria2 节点时，需单独确认风险，授权仅对本次导入生效。
 
 **v0.1.47 更新**
 

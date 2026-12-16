@@ -80,6 +80,8 @@ public struct HarborProxyNode: Codable, Identifiable, Sendable, Hashable {
     /// Canonical Mihomo options for imported nodes that the legacy fields
     /// cannot represent. Kept with the encrypted catalog.
     public var mihomoOptions: Data? = nil
+    /// Explicit consent for this manually imported Hysteria2 profile only.
+    public var allowInsecureHysteria2: Bool? = nil
     public var vpnGateMetrics: HarborVPNGateMetrics? = nil
     public init(id: String = UUID().uuidString, name: String, customName: String? = nil,
                 automaticName: String? = nil,
@@ -97,7 +99,7 @@ public struct HarborProxyNode: Codable, Identifiable, Sendable, Hashable {
         self.publicKey = publicKey; self.shortID = shortID; self.flow = flow
         self.alterID = alterID; self.subscriptionID = subscriptionID
     }
-    public var label: String { "\(protocolName.uppercased()) · \(host):\(port)" }
+    public var label: String { "\(protocolName.uppercased()) · \(host):\(port)" + (allowInsecureHysteria2 == true ? " · TLS 未校验" : "") }
     public var displayName: String { customName ?? automaticName ?? name }
 
     /// Stable, opaque key for the actual remote outbound configuration. Never
@@ -150,10 +152,14 @@ public enum HarborProxyNodeDeduplication {
     package struct ServerAddress: Hashable, Sendable {
         let host: String
         let port: Int
+        // Different WireGuard identities may share a single peer endpoint.
+        // Do not hide them behind the address-only community-node grouping.
+        let wireGuardIdentity: String?
 
         package init(_ node: HarborProxyNode) {
             host = HarborIPAddress.normalizedLiteral(node.host) ?? node.host.lowercased()
             port = node.port
+            wireGuardIdentity = node.protocolName == "wireguard" ? node.endpointSignature : nil
         }
     }
 
@@ -642,25 +648,68 @@ public enum HarborProxyLinks {
     }
 
     public static func parseReport(_ text: String) -> (nodes: [HarborProxyNode], rejected: Int) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = (!trimmed.contains("://") ? base64(trimmed).flatMap { String(data: $0, encoding: .utf8) } : nil) ?? trimmed
-        if let catalog = HarborMihomoImport.clashCatalog(body, limit: maximumNodes) { return catalog }
+        let report = detailedReport(text)
+        return (report.nodes, report.rejected)
+    }
+
+    public struct ImportReport: Sendable {
+        public let nodes: [HarborProxyNode]
+        public let rejected: Int
+        public let issues: [String]
+        public var issueSummary: String { issues.joined(separator: "；") }
+    }
+
+    /// Never include share URLs, credentials or raw configuration in errors.
+    /// Remote subscriptions use the default strict TLS policy.
+    public static func detailedReport(_ text: String, allowInsecureHysteria2: Bool = false) -> ImportReport {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        let compact = trimmed.filter { !$0.isWhitespace }
+        let decoded = !trimmed.contains("://") && !trimmed.contains("[Interface]")
+            ? base64(compact).flatMap { String(data: $0, encoding: .utf8) } : nil
+        let body = (decoded ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}")))
+        if body.split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: .whitespaces) == "[Interface]" }) {
+            do {
+                let node = try HarborWARPWireGuardProfile(importing: body).ordinaryNode()
+                return ImportReport(nodes: [node], rejected: 0, issues: [])
+            } catch {
+                return ImportReport(nodes: [], rejected: 1, issues: [error.localizedDescription])
+            }
+        }
+        if let catalog = HarborMihomoImport.clashCatalog(body, limit: maximumNodes,
+                                                        allowInsecureHysteria2: allowInsecureHysteria2) {
+            return ImportReport(nodes: catalog.nodes, rejected: catalog.rejected,
+                                issues: catalog.rejected > 0 ? ["Clash 配置包含无效、不受支持或未授权的出站参数"] : [])
+        }
         let lines = body.split(whereSeparator: \.isNewline).lazy
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
         var nodes: [HarborProxyNode] = []
         var rejected = 0
+        var issues: [String] = []
         for line in lines {
-            if nodes.count < maximumNodes, let node = parseLine(line) {
+            if nodes.count < maximumNodes, let node = parseLine(line, allowInsecureHysteria2: allowInsecureHysteria2) {
                 nodes.append(node)
             } else {
                 rejected += 1
+                if issues.count < 5 {
+                    let url = URLComponents(string: line)
+                    let scheme = url?.scheme?.lowercased() ?? ""
+                    if ["hy2", "hysteria2"].contains(scheme), !allowInsecureHysteria2,
+                       url?.queryItems?.contains(where: { $0.name == "insecure" && ["1", "true"].contains($0.value?.lowercased() ?? "") }) == true {
+                        issues.append("Hysteria2 请求跳过 TLS 证书校验，请在手动导入时明确确认风险")
+                    } else if nodes.count >= maximumNodes {
+                        issues.append("节点数量超出导入上限")
+                    } else {
+                        let known = ["vmess", "vless", "trojan", "ss", "hysteria2", "hy2", "tuic", "http", "https", "socks", "socks5"]
+                        issues.append((known.contains(scheme) ? scheme.uppercased() : "节点") + " 格式无效或包含不支持的参数")
+                    }
+                }
             }
         }
-        return (nodes, rejected)
+        return ImportReport(nodes: nodes, rejected: rejected, issues: Array(Set(issues)).sorted())
     }
 
-    private static func parseLine(_ input: String) -> HarborProxyNode? {
+    private static func parseLine(_ input: String, allowInsecureHysteria2: Bool = false) -> HarborProxyNode? {
         guard input.utf8.count <= 16_384 else { return nil }
         return {
             if input.hasPrefix("ss://") {
@@ -718,7 +767,7 @@ public enum HarborProxyLinks {
                   let proto = url.scheme?.lowercased(), let host = url.host, !host.isEmpty,
                   let query = HarborMihomoImport.queryItems(url.queryItems ?? []) else { return nil }
             if proto != "vless" && proto != "trojan" {
-                return HarborMihomoImport.shareLink(url, scheme: proto, host: host, query: query)
+                return HarborMihomoImport.shareLink(url, scheme: proto, host: host, query: query, allowInsecureHysteria2: allowInsecureHysteria2)
             }
             guard let port = url.port, (1...65535).contains(port), url.password == nil,
                   let auth = url.user, !auth.isEmpty else { return nil }

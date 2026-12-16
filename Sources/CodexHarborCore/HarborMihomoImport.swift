@@ -50,7 +50,7 @@ enum HarborMihomoImport {
             "sc-min-posts-interval-ms", "uplink-chunk-size", "session-length", "max-concurrency",
             "max-connections", "c-max-reuse-times", "h-max-request-times", "h-max-reusable-secs"])
 
-    static func clashCatalog(_ text: String, limit: Int) -> (nodes: [HarborProxyNode], rejected: Int)? {
+    static func clashCatalog(_ text: String, limit: Int, allowInsecureHysteria2: Bool = false) -> (nodes: [HarborProxyNode], rejected: Int)? {
         let hasYAMLKey = text.split(whereSeparator: \.isNewline).contains { line in
             let key = line.prefix(while: { $0 != ":" }).trimmingCharacters(in: .whitespaces)
             return ["proxies", "\"proxies\"", "'proxies'"].contains(key)
@@ -64,7 +64,7 @@ enum HarborMihomoImport {
         for entry in sequence.prefix(limit) {
             var remaining = 256
             if let object = jsonValue(entry, at: nil, depth: 0, remaining: &remaining) as? Options,
-               let node = nodeFromOptions(object) {
+               let node = nodeFromOptions(object, allowInsecureHysteria2: allowInsecureHysteria2) {
                 nodes.append(node)
             } else {
                 rejected += 1
@@ -111,7 +111,7 @@ enum HarborMihomoImport {
         }
     }
 
-    private static func nodeFromOptions(_ options: Options) -> HarborProxyNode? {
+    static func nodeFromOptions(_ options: Options, allowInsecureHysteria2: Bool = false) -> HarborProxyNode? {
         var outbound = options
         let name = outbound.removeValue(forKey: "name") as? String
         guard let type = outbound["type"] as? String, let host = outbound["server"] as? String,
@@ -121,10 +121,20 @@ enum HarborMihomoImport {
             as? String ?? ""
         let network = outbound["network"] as? String ?? (type == "hysteria2" || type == "tuic" || type == "wireguard" ? "udp" : "tcp")
         let security = outbound["reality-opts"] != nil ? "reality" : (outbound["tls"] as? Bool == true ? "tls" : "none")
-        let node = HarborProxyNode(name: name.flatMap { $0.isEmpty ? nil : String($0.prefix(160)) } ?? host,
+        var node = HarborProxyNode(name: name.flatMap { $0.isEmpty ? nil : String($0.prefix(160)) } ?? host,
             protocolName: protocolName, host: host, port: port, credential: credential,
             encryption: outbound["cipher"] as? String ?? "none", network: network, security: security,
             sni: (outbound["servername"] ?? outbound["sni"]) as? String ?? "")
+        if type == "hysteria2", boolean(outbound["skip-cert-verify"] ?? false) == true {
+            guard allowInsecureHysteria2 else { return nil }
+            node.allowInsecureHysteria2 = true
+        }
+        if type == "wireguard" {
+            // Canonicalize the single-peer full-tunnel representation across
+            // .conf and YAML imports, including bare interface IP literals.
+            guard let canonical = canonicalWireGuard(outbound) else { return nil }
+            outbound = canonical
+        }
         return storing(outbound, on: node)
     }
 
@@ -149,7 +159,9 @@ enum HarborMihomoImport {
               !node.host.isEmpty, node.host.utf8.count <= 253, !node.host.contains(where: \.isWhitespace),
               let port = options["port"] as? NSNumber, CFGetTypeID(port) != CFBooleanGetTypeID(),
               port.doubleValue == Double(node.port), (1...65535).contains(node.port),
-              options["skip-cert-verify"].map({ boolean($0) == false }) ?? true else { throw invalid }
+              options["skip-cert-verify"].map({ boolean($0) == false ||
+                  (type == "hysteria2" && node.allowInsecureHysteria2 == true && boolean($0) == true)
+              }) ?? true else { throw invalid }
         if let network = options["network"] {
             guard let transport = network as? String,
                   ["tcp", "ws", "grpc", "xhttp"].contains(transport),
@@ -167,10 +179,58 @@ enum HarborMihomoImport {
         } else if type == "trojan" || type == "hysteria2" {
             guard nonempty(options["password"]) else { throw invalid }
         } else if type == "wireguard" {
-            guard nonempty(options["private-key"]), nonempty(options["public-key"]),
-                  nonempty(options["ip"]) || nonempty(options["ipv6"]) else { throw invalid }
+            guard let canonical = canonicalWireGuard(options) else { throw invalid }
+            return canonical
         }
         return options
+    }
+
+    private static func canonicalWireGuard(_ input: Options) -> Options? {
+        guard let secret = input["private-key"] as? String,
+              let peer = input["public-key"] as? String,
+              HarborWARPWireGuardProfile.validKey(secret),
+              HarborWARPWireGuardProfile.validKey(peer),
+              input["pre-shared-key"].map({ ($0 as? String).map(HarborWARPWireGuardProfile.validKey) == true }) ?? true
+        else { return nil }
+        var result = input
+        var families: [String] = []
+        for (key, v6, full) in [("ip", false, "0.0.0.0/0"), ("ipv6", true, "::/0")] {
+            guard let raw = input[key] else { continue }
+            guard let address = raw as? String else { return nil }
+            let parts = address.split(separator: "/", omittingEmptySubsequences: false)
+            let maximum = v6 ? 128 : 32
+            guard (1...2).contains(parts.count),
+                  let literal = HarborIPAddress.normalizedLiteral(String(parts[0])),
+                  literal.contains(":") == v6 else { return nil }
+            let prefix = parts.count == 2 ? Int(parts[1]) : maximum
+            guard let prefix, (1...maximum).contains(prefix) else { return nil }
+            result[key] = "\(literal)/\(prefix)"
+            families.append(full)
+        }
+        guard !families.isEmpty else { return nil }
+        if let allowed = input["allowed-ips"] {
+            guard let list = allowed as? [String], let routes = try? HarborWARPWireGuardProfile.fullRoutes(list),
+                  Set(families).isSubset(of: Set(routes)) else { return nil }
+            result["allowed-ips"] = routes
+        } else {
+            result["allowed-ips"] = families
+        }
+        for (key, range) in [("mtu", 1280...1500), ("persistent-keepalive", 0...65535)] {
+            if let raw = input[key] {
+                guard let value = raw as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+                      value.doubleValue.isFinite, Double(value.intValue) == value.doubleValue,
+                      range.contains(value.intValue) else { return nil }
+            }
+        }
+        if let raw = input["reserved"] {
+            guard let bytes = raw as? [Int], bytes.count == 3, bytes.allSatisfy({ (0...255).contains($0) }) else { return nil }
+        }
+        if let raw = input["dns"] {
+            guard let servers = raw as? [String], servers.count <= 4,
+                  servers.allSatisfy({ HarborIPAddress.normalizedLiteral($0) != nil }) else { return nil }
+        }
+        result["udp"] = input["udp"] ?? true
+        return result
     }
 
     private static func validNested(_ key: String, value: Any) -> Bool {
@@ -228,7 +288,8 @@ enum HarborMihomoImport {
         return nil
     }
 
-    static func shareLink(_ url: URLComponents, scheme: String, host: String, query: [String: String]) -> HarborProxyNode? {
+    static func shareLink(_ url: URLComponents, scheme: String, host: String, query: [String: String],
+                          allowInsecureHysteria2: Bool = false) -> HarborProxyNode? {
         guard url.path.isEmpty || url.path == "/" else { return nil }
         let type: String
         let defaultPort: Int
@@ -249,11 +310,25 @@ enum HarborMihomoImport {
         switch type {
         case "hysteria2":
             guard supportsQueries(query, keys: ["sni", "insecure", "pinSHA256", "obfs", "obfs-password",
-                "mport", "up", "down"]), flag(query["insecure"] ?? "") == false,
+                "mport", "up", "down", "alpn"]), let insecure = flag(query["insecure"] ?? ""),
+                !insecure || allowInsecureHysteria2,
                 (query["pinSHA256"] ?? "").isEmpty, let user = url.user, !user.isEmpty else { return nil }
             options["password"] = url.password.map { user + ":" + $0 } ?? user
-            for key in ["sni", "obfs", "obfs-password", "up", "down"] {
+            options["skip-cert-verify"] = insecure
+            for key in ["sni", "up", "down"] {
                 if let value = query[key], !value.isEmpty { options[key] = value }
+            }
+            let obfs = query["obfs"] ?? ""
+            let obfsPassword = query["obfs-password"] ?? ""
+            if obfs.isEmpty || obfs == "none" {
+                guard obfsPassword.isEmpty else { return nil }
+            } else {
+                guard ["salamander", "gecko"].contains(obfs), !obfsPassword.isEmpty else { return nil }
+                options["obfs"] = obfs
+                options["obfs-password"] = obfsPassword
+            }
+            if let alpn = query["alpn"], !alpn.isEmpty {
+                options["alpn"] = alpn.split(separator: ",").map(String.init)
             }
             if let ports = query["mport"], !ports.isEmpty { options["ports"] = ports }
         case "tuic":
@@ -286,7 +361,7 @@ enum HarborMihomoImport {
             else if udp { return nil }
             options["sni"] = query["sni"]
         }
-        return nodeFromOptions(options)
+        return nodeFromOptions(options, allowInsecureHysteria2: allowInsecureHysteria2)
     }
 
     static func shadowsocksOptions(_ node: HarborProxyNode, query raw: String) -> HarborProxyNode? {

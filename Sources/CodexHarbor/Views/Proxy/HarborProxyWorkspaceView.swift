@@ -36,6 +36,7 @@ struct HarborProxyWorkspaceView: View {
     @State private var listNotice: ListNotice?
     @State private var reportingExitRefresh = false
     @State private var nodeLinks = ""
+    @State private var allowInsecureHysteria2 = false
     // Hover highlights are owned by individual cells, not the entire workspace.
     @State private var previewNodeID: String?
     @State private var deletionTargetID: DeletionTarget?
@@ -500,7 +501,7 @@ struct HarborProxyWorkspaceView: View {
 
     private func presentSheets<Content: View>(_ content: Content) -> some View {
         content
-        .sheet(item: $editor) { mode in editorSheet(mode) }
+        .sheet(item: $editor, onDismiss: { allowInsecureHysteria2 = false; nodeLinks = "" }) { mode in editorSheet(mode) }
         .sheet(isPresented: $showProxySettings) { HarborProxySettingsSheet(proxy: proxy) }
         .sheet(item: $renameTarget) { target in
             if let node = proxy.nodes.first(where: { $0.id == target.id }) {
@@ -1550,6 +1551,11 @@ struct HarborProxyWorkspaceView: View {
                                     .foregroundStyle(connected ? HarborColors.green : .primary)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
+                                if node.allowInsecureHysteria2 == true {
+                                    Image(systemName: "exclamationmark.shield")
+                                        .foregroundStyle(HarborColors.orange)
+                                        .help("此 Hysteria2 节点不验证 TLS 证书")
+                                }
                                 if node.customName != nil {
                                     Image(systemName: "pencil")
                                         .font(.system(size: 9))
@@ -1574,6 +1580,11 @@ struct HarborProxyWorkspaceView: View {
                                 .foregroundStyle(connected ? HarborColors.green : .primary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            if node.allowInsecureHysteria2 == true {
+                                Image(systemName: "exclamationmark.shield")
+                                    .foregroundStyle(HarborColors.orange)
+                                    .help("此 Hysteria2 节点不验证 TLS 证书")
+                            }
                             if node.customName != nil {
                                 Image(systemName: "pencil")
                                     .font(.system(size: 8.5, weight: .medium))
@@ -1722,6 +1733,11 @@ struct HarborProxyWorkspaceView: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(connected ? HarborColors.green : .primary)
                             .lineLimit(1)
+                        if node.allowInsecureHysteria2 == true {
+                            Image(systemName: "exclamationmark.shield")
+                                .foregroundStyle(HarborColors.orange)
+                                .help("此 Hysteria2 节点不验证 TLS 证书")
+                        }
                         if node.customName != nil {
                             Image(systemName: "pencil")
                                 .font(.system(size: 8.5, weight: .medium))
@@ -2116,7 +2132,7 @@ struct HarborProxyWorkspaceView: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 Text(mode == .importChoice ? "新增代理配置"
-                     : (mode == .subscription ? "添加订阅" : (mode == .editSubscription ? "编辑订阅" : "导入节点链接")))
+                     : (mode == .subscription ? "添加订阅" : (mode == .editSubscription ? "编辑订阅" : "导入节点配置")))
                     .font(.system(size: 19, weight: .bold, design: .rounded))
                 Spacer(minLength: 0)
                 Button { editor = nil } label: {
@@ -2157,8 +2173,10 @@ struct HarborProxyWorkspaceView: View {
                         subscriptionError = nil
                         editor = .subscription
                     }
-                    importOption("节点分享链接", subtitle: "粘贴 VLESS、VMess、Trojan 或 SS 链接",
+                    importOption("节点链接 / 配置文件", subtitle: "分享链接、Base64、Clash YAML、WireGuard .conf",
                                  symbol: "square.and.arrow.down", tint: HarborColors.purple) {
+                        allowInsecureHysteria2 = false
+                        subscriptionError = nil
                         editor = .links
                     }
                 }
@@ -2202,7 +2220,12 @@ struct HarborProxyWorkspaceView: View {
                 }
             } else {
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("节点分享链接").font(.callout.weight(.semibold))
+                    HStack {
+                        Text("节点链接或配置").font(.callout.weight(.semibold))
+                        Spacer()
+                        Button("选择文件…") { loadNodeConfigurationFile() }
+                            .disabled(editorSaving)
+                    }
                     TextEditor(text: $nodeLinks)
                         .font(.system(size: 11.5, design: .monospaced))
                         .frame(height: 140)
@@ -2211,9 +2234,19 @@ struct HarborProxyWorkspaceView: View {
                                     in: RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10)
                             .stroke(Color.primary.opacity(0.12)))
-                    Text("每行一条链接，不影响已连接的代理")
+                    Text("支持多行分享链接、Base64、Clash YAML 或单 Peer WireGuard 配置。不替换 WARP，不自动切换当前连接。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Toggle("允许本次导入的 Hysteria2 节点跳过 TLS 证书校验", isOn: $allowInsecureHysteria2)
+                        .font(.caption)
+                        .disabled(editorSaving)
+                    if allowInsecureHysteria2 {
+                        Text("风险：无法验证服务器身份，可能遭遇中间人攻击。只对本次手动导入的相应节点生效。")
+                            .font(.caption)
+                            .foregroundStyle(HarborColors.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     if let subscriptionError {
                         Text(subscriptionError)
                             .font(.system(size: 11))
@@ -2269,10 +2302,11 @@ struct HarborProxyWorkspaceView: View {
                             return
                         } else {
                             let links = nodeLinks
+                            let allowInsecure = allowInsecureHysteria2
                             editorSaving = true
                             subscriptionError = nil
                             Task {
-                                let saved = await proxy.addLinks(links)
+                                let saved = await proxy.addLinks(links, allowInsecureHysteria2: allowInsecure)
                                 editorSaving = false
                                 if saved {
                                     nodeLinks = ""
@@ -2314,6 +2348,29 @@ struct HarborProxyWorkspaceView: View {
         .frame(minHeight: mode == .importChoice ? 356 : (mode == .links ? 375 : 370))
         .onExitCommand {
             if !editorSaving { editor = nil }
+        }
+    }
+
+    private func loadNodeConfigurationFile() {
+        let panel = NSOpenPanel()
+        panel.title = "导入代理配置文件"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            guard let data = try handle.read(upToCount: 2_000_001), data.count <= 2_000_000,
+                  let value = String(data: data, encoding: .utf8) else {
+                subscriptionError = "配置必须为 UTF-8 文本且不超过 2 MB"
+                return
+            }
+            nodeLinks = value
+            allowInsecureHysteria2 = false
+            subscriptionError = nil
+        } catch {
+            subscriptionError = "无法读取配置文件"
         }
     }
 

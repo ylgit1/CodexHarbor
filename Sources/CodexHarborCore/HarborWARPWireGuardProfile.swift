@@ -15,6 +15,8 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
     public let mtu: Int?
     public let keepalive: Int?
     public let reserved: [UInt8]?
+    // Optional for compatibility with older encrypted WARP identities.
+    public let allowedIPs: [String]?
 
     public init(importing raw: String, reserved: [UInt8]? = nil) throws {
         guard raw.utf8.count <= 16384 else { throw Self.invalid() }
@@ -67,10 +69,12 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
         }
         ipv4 = v4
         ipv6 = v6
-        let routes = Set(Self.list(allowed))
-        guard routes.isSubset(of: ["0.0.0.0/0", "::/0"]),
-              v4 == nil || routes.contains("0.0.0.0/0"),
-              v6 == nil || routes.contains("::/0") else { throw Self.invalid() }
+        let routes = try Self.fullRoutes(Self.list(allowed))
+        guard v4 == nil || routes.contains("0.0.0.0/0"),
+              v6 == nil || routes.contains("::/0") else {
+            throw HarborProxyError.invalid("WireGuard AllowedIPs 未覆盖配置的地址族")
+        }
+        allowedIPs = routes
         guard let url = URLComponents(string: "udp://" + endpoint),
               url.user == nil, url.password == nil, url.path.isEmpty,
               url.query == nil, url.fragment == nil,
@@ -92,11 +96,32 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
         try validate()
     }
 
-    public func validate() throws {
-        func validKey(_ key: String) -> Bool {
-            guard let data = Data(base64Encoded: key), data.count == 32 else { return false }
-            return data.contains { $0 != 0 }
+    // Only equivalent full-tunnel routes can be normalized. Never expand a
+    // partial VPN route into a full-tunnel route or execute wg-quick hooks.
+    static func fullRoutes(_ raw: [String]) throws -> [String] {
+        var routes = Set(raw)
+        for (first, second, full) in [
+            ("0.0.0.0/1", "128.0.0.0/1", "0.0.0.0/0"),
+            ("::/1", "8000::/1", "::/0")
+        ] {
+            if routes.contains(first) && routes.contains(second) {
+                routes.remove(first)
+                routes.remove(second)
+                routes.insert(full)
+            }
         }
+        guard !routes.isEmpty, routes.isSubset(of: ["0.0.0.0/0", "::/0"]) else {
+            throw HarborProxyError.invalid("WireGuard AllowedIPs 仅支持完整 IPv4/IPv6 网段或等价的两段 /1 路由")
+        }
+        return ["0.0.0.0/0", "::/0"].filter { routes.contains($0) }
+    }
+
+    static func validKey(_ key: String) -> Bool {
+        guard let data = Data(base64Encoded: key), data.count == 32 else { return false }
+        return data.contains { $0 != 0 }
+    }
+
+    public func validate() throws {
         func validAddress(_ address: String?, ipv6: Bool) -> Bool {
             guard let address else { return true }
             let parts = address.split(separator: "/", omittingEmptySubsequences: false)
@@ -105,8 +130,16 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
                   literal.contains(":") == ipv6 else { return false }
             return (1...(ipv6 ? 128 : 32)).contains(prefix)
         }
-        guard validKey(privateKey), validKey(publicKey),
-              presharedKey.map(validKey) ?? true, ipv4 != nil || ipv6 != nil,
+        guard Self.validKey(privateKey), Self.validKey(publicKey),
+              presharedKey.map(Self.validKey) ?? true else {
+            throw HarborProxyError.invalid("WireGuard 密钥必须是有效的 32 字节 Base64 编码")
+        }
+        if let allowedIPs {
+            let routes = try Self.fullRoutes(allowedIPs)
+            guard ipv4 == nil || routes.contains("0.0.0.0/0"),
+                  ipv6 == nil || routes.contains("::/0") else { throw Self.invalid() }
+        }
+        guard ipv4 != nil || ipv6 != nil,
               validAddress(ipv4, ipv6: false), validAddress(ipv6, ipv6: true),
               (1...65535).contains(port), !server.isEmpty,
               HarborIPAddress.normalizedLiteral(server) != nil ||
@@ -146,6 +179,7 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
         mtu = source.mtu
         keepalive = source.keepalive
         reserved = source.reserved
+        allowedIPs = source.allowedIPs
         self.server = server
         self.port = port
         try validate()
@@ -178,6 +212,17 @@ public struct HarborWARPWireGuardProfile: Codable, Equatable, Sendable {
         node.host = server
         node.port = port
         node.credential = Self.credentialPrefix + (try encoder.encode(self)).base64EncodedString()
+        return node
+    }
+
+    /// Regular single-peer WireGuard nodes use the existing encrypted Mihomo
+    /// catalog, never the reserved built-in WARP identity.
+    public func ordinaryNode(name: String? = nil) throws -> HarborProxyNode {
+        var options = try outbound(name: name ?? "WireGuard · " + endpointText)
+        if let reserved { options["reserved"] = reserved.map(Int.init) }
+        options["allowed-ips"] = allowedIPs ?? [ipv4 == nil ? nil : "0.0.0.0/0",
+                                                ipv6 == nil ? nil : "::/0"].compactMap { $0 }
+        guard let node = HarborMihomoImport.nodeFromOptions(options) else { throw Self.invalid() }
         return node
     }
 

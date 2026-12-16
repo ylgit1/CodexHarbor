@@ -610,6 +610,13 @@ package final class HarborMihomoResidentCore {
                 guard !isLive(identity) else { throw invalid("辅助核心未退出") }
             }
         }
+        // The process may have exited just before its listening socket is
+        // observed as closed. Bound this confirmation to the retirement
+        // path; never wait in the native selector or kill another owner.
+        let releaseDeadline = ContinuousClock.now + .seconds(1)
+        while HarborLoopbackTCP.isListening(aux.port) && ContinuousClock.now < releaseDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         guard !HarborLoopbackTCP.isListening(aux.port) else { throw invalid("辅助端口尚未释放") }
         auxiliaryProcesses.removeValue(forKey: aux.port)
         auxiliaryDiagnostics.removeValue(forKey: aux.port)

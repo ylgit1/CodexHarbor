@@ -2521,7 +2521,7 @@ final class HarborProxyManager: ObservableObject {
     }
 
     @discardableResult
-    func addLinks(_ value: String) async -> Bool {
+    func addLinks(_ value: String, allowInsecureHysteria2: Bool = false) async -> Bool {
         guard configurationLoaded, !busy, !connectionTransition, !shuttingDownConnection,
               value.utf8.count <= 2_000_000 else {
             detail = "请等待当前操作结束；单次导入内容不能超过 2 MB"
@@ -2531,14 +2531,17 @@ final class HarborProxyManager: ObservableObject {
         defer { busy = false }
         let existing = nodes
         let (parsed, additions) = await Task.detached(priority: .utility) {
-            let parsed = HarborProxyLinks.parseReport(value)
+            let parsed = HarborProxyLinks.detailedReport(value, allowInsecureHysteria2: allowInsecureHysteria2)
             return (parsed, HarborProxyNodeDeduplication.newNodes(parsed.nodes, excluding: existing))
         }.value
         guard !Task.isCancelled, !shuttingDownConnection else { return false }
         let duplicates = parsed.nodes.count - additions.count
-        guard !parsed.nodes.isEmpty else { detail = "未找到有效节点链接"; return false }
+        guard !parsed.nodes.isEmpty else {
+            detail = parsed.issueSummary.isEmpty ? "未找到有效节点配置" : parsed.issueSummary
+            return false
+        }
         guard !additions.isEmpty else {
-            detail = "节点已存在，已跳过 \(duplicates) 个重复节点"
+            detail = "节点已存在，已跳过 \(duplicates) 个重复节点" + (parsed.issueSummary.isEmpty ? "" : "；" + parsed.issueSummary)
             return false
         }
         do { try validateCatalogSize(nodes: nodes.count + additions.count, subscriptions: subscriptions.count) }
@@ -2551,6 +2554,7 @@ final class HarborProxyManager: ObservableObject {
         detail = "已导入 \(additions.count) 个节点"
             + (duplicates > 0 ? "；已跳过 \(duplicates) 个重复节点" : "")
             + (parsed.rejected > 0 ? "；已跳过 \(parsed.rejected) 条无效或超出限制的配置" : "")
+            + (parsed.issueSummary.isEmpty ? "" : "；" + parsed.issueSummary)
         return true
     }
 
@@ -2986,9 +2990,12 @@ final class HarborProxyManager: ObservableObject {
         var usage: HarborProxySubscriptionUsage?
         var vpnGateReceipt: VPNGateFeedReceipt? = nil
         var reusedVPNGateList = false
+        var importIssues: String = ""
 
         var rejectedSummary: String {
-            rejected == 0 ? "" : "；已跳过 \(rejected) 条无效、不支持或超出上限的配置"
+            guard rejected > 0 else { return "" }
+            return "；已跳过 \(rejected) 条无效、不支持或超出上限的配置" +
+                (importIssues.isEmpty ? "" : "；" + importIssues)
         }
     }
 
@@ -3023,15 +3030,15 @@ final class HarborProxyManager: ObservableObject {
         let activeProxyPort = running && proxyRouteReady ? localPort : nil
         let configuration = HarborProxyHTTP.configuration(httpPort: activeProxyPort)
         let feed = try await fetchSubscriptionText(request, configuration: configuration)
-        let parsed = await Task.detached(priority: .utility) { HarborProxyLinks.parseReport(feed.text) }.value
+        let parsed = await Task.detached(priority: .utility) { HarborProxyLinks.detailedReport(feed.text) }.value
         guard !parsed.nodes.isEmpty else {
-            throw HarborProxyError.invalid("订阅没有可识别的节点，已拒绝清空旧列表")
+            throw HarborProxyError.invalid("订阅没有可识别的节点，已拒绝清空旧列表" + (parsed.issueSummary.isEmpty ? "" : "；" + parsed.issueSummary))
         }
         return DownloadedSubscription(nodes: parsed.nodes.map { original in
             var node = original
             node.subscriptionID = id
             return node
-        }, rejected: parsed.rejected, usage: feed.usage)
+        }, rejected: parsed.rejected, usage: feed.usage, importIssues: parsed.issueSummary)
     }
 
     private func fetchSubscriptionText(

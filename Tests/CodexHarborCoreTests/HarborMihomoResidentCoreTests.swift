@@ -72,6 +72,94 @@ struct HarborMihomoResidentCoreTests {
         #expect(result.status == 0, "Fixture core configuration check: \(String(decoding: result.data, as: UTF8.self))")
     }
 
+    @Test("Ordinary WireGuard and consented Hysteria2 imports reach the actual Mihomo configuration")
+    func ordinaryWireGuardAndHysteria2() async throws {
+        let key = Data(repeating: 11, count: 32).base64EncodedString()
+        let peer = Data(repeating: 22, count: 32).base64EncodedString()
+        let conf = """
+        [Interface]
+        PrivateKey = \(key)
+        Address = 2001:db8::2/64
+        [Peer]
+        PublicKey = \(peer)
+        AllowedIPs = ::/1, 8000::/1
+        Endpoint = 127.0.0.1:25000
+        PersistentKeepalive = 15
+        """
+        let report = HarborProxyLinks.detailedReport(conf)
+        #expect(report.rejected == 0)
+        let wg = try #require(report.nodes.first)
+        #expect(wg.protocolName == "wireguard")
+        #expect(!HarborIndependentWARP.isBuiltIn(wg))
+        #expect(wg.network == "udp")
+        let outbound = try HarborMihomoCatalog.outbound(for: wg)
+        #expect(outbound["ipv6"] as? String == "2001:db8::2/64")
+        #expect(outbound["allowed-ips"] as? [String] == ["::/0"])
+        #expect(outbound["persistent-keepalive"] as? Int == 15)
+        #expect(outbound["udp"] as? Bool == true)
+        let yaml = """
+        proxies:
+          - name: YAML fixture
+            type: wireguard
+            server: 127.0.0.1
+            port: 25000
+            private-key: "\(key)"
+            public-key: "\(peer)"
+            ipv6: "2001:db8::2/64"
+            allowed-ips: ["::/0"]
+            persistent-keepalive: 15
+        """
+        let yamlNode = try #require(HarborProxyLinks.parse(yaml).first)
+        #expect(yamlNode.endpointSignature == wg.endpointSignature)
+        let encoded = Data(conf.utf8).base64EncodedString()
+        let wrapped = stride(from: 0, to: encoded.count, by: 32).map { i in
+            String(encoded.dropFirst(i).prefix(32))
+        }.joined(separator: "\n")
+        #expect(HarborProxyLinks.parse(wrapped).first?.endpointSignature == wg.endpointSignature)
+        let second = try #require(HarborProxyLinks.parse(conf.replacingOccurrences(of: key,
+            with: Data(repeating: 33, count: 32).base64EncodedString())).first)
+        #expect(HarborProxyNodeDeduplication.newNodes([yamlNode, second], excluding: [wg]).map(\.id) == [second.id])
+        #expect(HarborProxyNodeDeduplication.onePerAddress([wg, second]).count == 2)
+        #expect(HarborProxyLinks.detailedReport(conf.replacingOccurrences(of: key, with: "bad")).issueSummary.contains("32 字节"))
+        #expect(HarborProxyLinks.detailedReport(conf.replacingOccurrences(of: "::/1, 8000::/1", with: "::/1")).rejected == 1)
+        #expect(HarborProxyLinks.detailedReport(conf + "\nPostUp = echo invalid").rejected == 1)
+        let v4 = try #require(HarborProxyLinks.parse(conf.replacingOccurrences(of: "2001:db8::2/64", with: "10.0.0.2/24")
+            .replacingOccurrences(of: "::/1, 8000::/1", with: "0.0.0.0/1, 128.0.0.0/1")).first)
+        #expect(try HarborMihomoCatalog.outbound(for: v4)["allowed-ips"] as? [String] == ["0.0.0.0/0"])
+        let hy = "hysteria2://fixture@127.0.0.1:25001/?sni=fixture.invalid&insecure=1&alpn=h3&obfs=none#Fixture"
+        let strict = HarborProxyLinks.detailedReport(hy)
+        #expect(strict.nodes.isEmpty)
+        #expect(strict.issueSummary.contains("TLS"))
+        let hyNode = try #require(HarborProxyLinks.detailedReport(hy, allowInsecureHysteria2: true).nodes.first)
+        let hyOutbound = try HarborMihomoCatalog.outbound(for: hyNode)
+        #expect(hyOutbound["skip-cert-verify"] as? Bool == true)
+        #expect(hyOutbound["alpn"] as? [String] == ["h3"])
+        #expect(hyOutbound["obfs"] == nil)
+        #expect(hyNode.allowInsecureHysteria2 == true)
+        var revoked = hyNode
+        revoked.allowInsecureHysteria2 = nil
+        #expect(throws: HarborProxyError.self) { try HarborMihomoCatalog.outbound(for: revoked) }
+        let roundTrip = try JSONDecoder().decode(HarborProxyNode.self, from: JSONEncoder().encode(hyNode))
+        #expect(roundTrip.endpointSignature == hyNode.endpointSignature)
+        let secured = try #require(HarborProxyLinks.parse(hy.replacingOccurrences(of: "insecure=1", with: "insecure=0")).first)
+        #expect(try HarborMihomoCatalog.outbound(for: secured)["skip-cert-verify"] as? Bool == false)
+
+        let binary = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Mihomo/arm64/mihomo")
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("harbor-wireguard-import-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = root.appendingPathComponent("config.json")
+        let configData = try HarborMihomoProbeConfiguration.make(nodes: [wg, v4, hyNode],
+            controllerPort: 29180, secret: String(repeating: "x", count: 32))
+        try HarborProxyPrivateFile.write(configData, to: config)
+        let checked = try await HarborProxyCommand.run(binary, arguments: ["-t", "-d", root.path, "-f", config.path],
+                                                       timeout: 8, outputLimit: 2048)
+        #expect(checked.status == 0, "Bundled Mihomo rejected the imported fixture configuration")
+    }
+
     @Test("A slow old-connection cleanup leaves selector confirmations independent")
     func asynchronousSelectorCleanup() async throws {
         actor Controller {
